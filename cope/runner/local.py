@@ -1960,8 +1960,26 @@ def _next_playable_game_for_worker(
         placeholders = ", ".join("?" for _ in blocked_games)
         conditions += f" AND id NOT IN ({placeholders})"
         parameters.extend(blocked_games)
-    row = connection.execute(
-        f"""
+    local_version_ids = [
+        int(row["id"])
+        for row in connection.execute(
+            """SELECT local_version.id
+               FROM engine_versions local_version
+               JOIN worker_engine_discoveries discovery
+                 ON discovery.local_key = local_version.worker_local_key
+               WHERE discovery.worker_id = ?
+                 AND local_version.distribution = 'worker_local'""",
+            (worker.id,),
+        )
+    ]
+    for prefer_local in (True, False) if local_version_ids else (False,):
+        selection_conditions = conditions
+        selection_parameters = list(parameters)
+        if prefer_local:
+            selection_conditions += " AND (white_engine_id = ANY(?) OR black_engine_id = ANY(?))"
+            selection_parameters.extend((local_version_ids, local_version_ids))
+        row = connection.execute(
+            f"""
         WITH blocked_versions AS MATERIALIZED (
           SELECT local_version.id
           FROM engine_versions local_version
@@ -1975,13 +1993,15 @@ def _next_playable_game_for_worker(
         )
         SELECT id
         FROM games
-        WHERE {conditions}
+        WHERE {selection_conditions}
         ORDER BY ((game_number - 1) / 2), round, pair_index, game_number, id
         LIMIT 1
-        """,
-        parameters,
-    ).fetchone()
-    return None if row is None else get_game(connection, int(row["id"]))
+            """,
+            selection_parameters,
+        ).fetchone()
+        if row is not None:
+            return get_game(connection, int(row["id"]))
+    return None
 
 
 def _worker_has_local_engines(
