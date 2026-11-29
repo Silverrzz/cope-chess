@@ -39,6 +39,7 @@ from cope.core.models import (
     ToolJobProgress,
     ToolJobPuzzleResult,
     WORKER_PROTOCOL_VERSION,
+    WORKER_SEARCH_SUBPROTOCOL,
     WorkerControlSettings,
     WorkerControlState,
     WorkerGameAssignment,
@@ -254,6 +255,7 @@ async def run_worker_server(config: WorkerServerConfig) -> None:
             ping_timeout=ping_timeout_s,
             close_timeout=1,
             compression=None,
+            subprotocols=[WORKER_SEARCH_SUBPROTOCOL],
             max_queue=256,
             max_size=8 * 1024 * 1024,
         ):
@@ -2875,8 +2877,16 @@ class WorkerEngineTransport:
 
     def submit_engine_search(self, engine_id, position, command, info_handler, parse_result):
         async def search():
-            await self._execute_engine_command(engine_id, position, None)
-            output = await self._execute_engine_command(engine_id, command, info_handler)
+            if (
+                getattr(self._websocket, "subprotocol", None) == WORKER_SEARCH_SUBPROTOCOL
+                and command.strip().lower() != "go infinite"
+            ):
+                output = await self._execute_engine_command(
+                    engine_id, command, info_handler, position=position,
+                )
+            else:
+                await self._execute_engine_command(engine_id, position, None)
+                output = await self._execute_engine_command(engine_id, command, info_handler)
             return parse_result(output)
 
         with self._pending_lock:
@@ -2936,11 +2946,15 @@ class WorkerEngineTransport:
         engine_id: int,
         command: str,
         info_handler: Callable[[str], None] | None,
+        *,
+        position: str | None = None,
     ) -> EngineCommandOutput:
         command_lock = self._command_locks.setdefault(engine_id, asyncio.Lock())
         async with command_lock:
             try:
-                return await self._execute_engine_command_locked(engine_id, command, info_handler)
+                return await self._execute_engine_command_locked(
+                    engine_id, command, info_handler, position=position,
+                )
             finally:
                 if command.startswith("go"):
                     with self._clock_lock:
@@ -2951,6 +2965,8 @@ class WorkerEngineTransport:
         engine_id: int,
         command: str,
         info_handler: Callable[[str], None] | None,
+        *,
+        position: str | None = None,
     ) -> EngineCommandOutput:
         assignment = self._assignment.assignment
         is_search = command.startswith("go")
@@ -2966,7 +2982,8 @@ class WorkerEngineTransport:
                 **assignment.message_fields(),
                 engine_id=engine_id,
                 command=command,
-            ),
+                position=position,
+            ).model_dump(exclude_none=True),
             lock=self._send_lock,
         )
 

@@ -9,6 +9,7 @@ from cope.variants import VariantId, get_variant
 
 
 WORKER_PROTOCOL_VERSION = 21
+WORKER_SEARCH_SUBPROTOCOL = "cope-search-v1"
 BENCHMARK_PROTOCOL_VERSION = 16
 PROTOCOL_VERSION = WORKER_PROTOCOL_VERSION
 ENGINE_PROCESS_MEMORY_OVERHEAD_MB = 64
@@ -569,6 +570,25 @@ class AssignmentProgress(AssignmentMessage):
 class EngineCommand(AssignmentMessage):
     engine_id: int = Field(gt=0)
     command: str = Field(min_length=1)
+    position: str | None = None
+
+    @model_validator(mode="after")
+    def validate_search_position(self) -> EngineCommand:
+        if self.position is not None and not (
+            self.position.startswith("position ")
+            and (self.command == "go" or self.command.startswith("go "))
+            and self.command.strip().lower() != "go infinite"
+        ):
+            raise ValueError("a position can only accompany a finite search")
+        return self
+
+    def reply_fields(self) -> dict[str, int | str]:
+        return {
+            "assignment_id": self.assignment_id,
+            "assignment_key": self.assignment_key,
+            "game_id": self.game_id,
+            "engine_id": self.engine_id,
+        }
 
 
 class EngineCommandStarted(AssignmentMessage):

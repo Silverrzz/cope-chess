@@ -16,6 +16,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ from cope.core.models import (
     ToolJobProgress,
     ToolJobPuzzleResult,
     WORKER_PROTOCOL_VERSION,
+    WORKER_SEARCH_SUBPROTOCOL,
     WorkerControlState,
     WorkerGameAssignment,
     WorkerIdentityHello,
@@ -87,7 +89,7 @@ ENGINE_INFO_SEND_INTERVAL_S = 0.5
 ENGINE_CLOCK_SEND_INTERVAL_S = 0.5
 ENGINE_BENCHMARK_CONCURRENCY = 2
 TELEMETRY_BATCH_INTERVAL_S = 0.25
-TELEMETRY_BATCH_MAX_MESSAGES = 128
+TELEMETRY_BATCH_MAX_MESSAGES = 32
 RESOURCE_TELEMETRY_INTERVAL_S = 2.0
 
 
@@ -183,7 +185,7 @@ class _WorkerTelemetryBatcher:
         self._task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await self._task
-        await self.flush()
+        self._pending.clear()
 
     async def _run(self) -> None:
         while True:
@@ -191,15 +193,19 @@ class _WorkerTelemetryBatcher:
             await self.flush()
 
     async def flush(self) -> None:
-        messages = list(self._pending.values())
-        self._pending.clear()
-        for offset in range(0, len(messages), TELEMETRY_BATCH_MAX_MESSAGES):
-            await _send_message(
-                self._websocket,
-                "worker_telemetry_batch",
-                {"messages": messages[offset : offset + TELEMETRY_BATCH_MAX_MESSAGES]},
-                lock=self._send_lock,
-            )
+        remaining = len(self._pending)
+        while remaining and self._pending:
+            async with self._send_lock:
+                keys = tuple(islice(self._pending, min(remaining, TELEMETRY_BATCH_MAX_MESSAGES)))
+                if not keys:
+                    break
+                messages = [self._pending.pop(key) for key in keys]
+                await _send_message(self._websocket, "worker_telemetry_batch", {"messages": messages})
+            remaining -= len(messages)
+            if remaining:
+                await asyncio.sleep(0)
+                if self._send_lock.locked():
+                    break
 
 
 class _WorkerResourceSampler:
@@ -482,6 +488,7 @@ async def _run_worker_connection(
         max_size=8 * 1024 * 1024,
         close_timeout=5,
         max_queue=256,
+        subprotocols=[WORKER_SEARCH_SUBPROTOCOL],
     ) as websocket:
         hello = _build_hello(connection_config, hw).model_copy(update={"control": hello_control})
         await _send_message(websocket, "hello", hello.model_dump(mode="json", exclude_none=True))
@@ -2112,11 +2119,11 @@ async def _serve_assignment(
                 websocket,
                 "engine_command_started",
                 EngineCommandStarted(
-                    **command.model_dump(exclude={"command"}),
+                    **command.reply_fields(),
                 ),
                 lock=send_lock,
             )
-            command_timer = _CommandTimer()
+            command_timer = _CommandTimer(started=command.position is None)
 
             info_publisher = (
                 _EngineInfoPublisher(
@@ -2146,6 +2153,7 @@ async def _serve_assignment(
                         command.command,
                         line_callback,
                         command_timer,
+                        position=command.position,
                     )
                 )
                 if info_publisher is not None:
@@ -2247,7 +2255,7 @@ async def _serve_assignment(
                 break
 
             result = EngineCommandResult(
-                **command.model_dump(exclude={"command"}),
+                **command.reply_fields(),
                 lines=_compact_search_result_lines(
                     result_lines, command_elapsed_ms, allow_partial=assignment.variant == "tak",
                     allow_statistics=assignment.variant == "secret-queen",
@@ -2395,22 +2403,29 @@ def _validate_assignment_message(
 
 
 class _CommandTimer:
-    def __init__(self) -> None:
-        self._started_ns = time.monotonic_ns()
+    def __init__(self, *, started: bool = True) -> None:
+        self._started_ns = time.monotonic_ns() if started else None
         self._ended_ns: int | None = None
         self._lock = threading.Lock()
+
+    def start(self) -> None:
+        with self._lock:
+            self._started_ns = time.monotonic_ns()
 
     def stop(self) -> int:
         with self._lock:
             if self._ended_ns is None:
                 self._ended_ns = time.monotonic_ns()
-            ended_ns = self._ended_ns
-        return max(0, round((ended_ns - self._started_ns) / 1_000_000))
+            return self._elapsed_ms(self._ended_ns)
 
     def elapsed_ms(self) -> int:
         with self._lock:
             ended_ns = self._ended_ns
-        now_ns = time.monotonic_ns() if ended_ns is None else ended_ns
+            return self._elapsed_ms(time.monotonic_ns() if ended_ns is None else ended_ns)
+
+    def _elapsed_ms(self, now_ns: int) -> int:
+        if self._started_ns is None:
+            return 0
         return max(0, round((now_ns - self._started_ns) / 1_000_000))
 
 
@@ -2476,7 +2491,7 @@ async def _run_infinite_engine_search(
     await _send_message(
         websocket,
         "engine_command_started",
-        EngineCommandStarted(**command.model_dump(exclude={"command"})),
+        EngineCommandStarted(**command.reply_fields()),
         lock=send_lock,
     )
     command_timer = _CommandTimer()
@@ -2499,8 +2514,7 @@ async def _run_infinite_engine_search(
             websocket,
             "assignment_failed",
             AssignmentFailed(
-                **command.model_dump(exclude={"command", "engine_id"}),
-                engine_id=command.engine_id,
+                **command.reply_fields(),
                 engine_name=engine_name,
                 stage="runtime" if engine.process_started else "start",
                 error=(str(error).strip() or error.__class__.__name__)[-8000:],
@@ -2512,13 +2526,12 @@ async def _run_infinite_engine_search(
         clock_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await clock_task
-        await telemetry.flush()
         telemetry.discard(command.assignment_id, command.engine_id)
     await _send_message(
         websocket,
         "engine_command_result",
         EngineCommandResult(
-            **command.model_dump(exclude={"command"}),
+            **command.reply_fields(),
             lines=_compact_search_result_lines(result_lines, elapsed_ms),
             elapsed_ms=elapsed_ms,
         ),
@@ -2655,7 +2668,7 @@ async def _publish_engine_clock(
         telemetry.offer(
             "engine_clock",
             EngineClock(
-                **command.model_dump(exclude={"command"}),
+                **command.reply_fields(),
                 elapsed_ms=command_timer.elapsed_ms(),
             ),
         )
@@ -2731,7 +2744,7 @@ class _EngineInfoPublisher:
             line = self._latest_line
             self._latest_line = None
             info = EngineInfo(
-                **self._command.model_dump(exclude={"command"}),
+                **self._command.reply_fields(),
                 lines=[line],
                 elapsed_ms=self._command_timer.elapsed_ms(),
             )
@@ -2752,9 +2765,14 @@ def _handle_engine_command_timed(
     command: str,
     line_callback,
     command_timer: _CommandTimer | None = None,
+    *,
+    position: str | None = None,
 ) -> tuple[list[str], int]:
     command_timer = _CommandTimer() if command_timer is None else command_timer
     try:
+        if position is not None:
+            engine.handle_command(position)
+            command_timer.start()
         lines = engine.handle_command(command, line_callback)
     finally:
         elapsed_ms = command_timer.stop()
