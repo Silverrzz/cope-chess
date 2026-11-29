@@ -1186,12 +1186,16 @@ def create_tournament(
         from cope.db.benchmarks import get_common_benchmark_reference
 
         engines = tuple(get_engine(connection, engine_id) for engine_id in config.participants)
-        if any(engine is None or engine.distribution != "managed" or engine.artifact is None for engine in engines):
-            raise ValueError("New rated tournaments require managed builds with reference benchmarks for hardware-scaled clocks")
-        reference = get_common_benchmark_reference(connection, engines)
-        if reference is None:
-            raise ValueError("Participants need artifact-verified benchmarks on a shared reference CPU for hardware-scaled clocks")
-        config = TournamentConfig.model_validate({**config.model_dump(), "clock_reference_hardware_key": reference.hardware_key})
+        if any(engine is None for engine in engines):
+            raise ValueError("One or more tournament participants no longer exist")
+        managed_engines = tuple(engine for engine in engines if engine.distribution == "managed")
+        if any(engine.artifact is None for engine in managed_engines):
+            raise ValueError("Managed participants in new rated tournaments require published builds with reference benchmarks")
+        if managed_engines:
+            reference = get_common_benchmark_reference(connection, managed_engines)
+            if reference is None:
+                raise ValueError("Managed participants need artifact-verified benchmarks on a shared reference CPU for hardware-scaled clocks")
+            config = TournamentConfig.model_validate({**config.model_dump(), "clock_reference_hardware_key": reference.hardware_key})
     validate_tournament_variant(connection, config)
     if status == "scheduled" and scheduled_start_at is None:
         raise ValueError("scheduled tournaments require a start time")

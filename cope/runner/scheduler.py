@@ -209,7 +209,7 @@ def start_tournament(
     ):
         raise ValueError("only a draft or unstarted scheduled tournament can be started")
     if not _prepare_clock_reference(connection, tournament):
-        raise ValueError("Every participant needs an artifact-verified benchmark on the reference hardware")
+        raise ValueError("Every managed participant needs an artifact-verified benchmark on the reference hardware")
     return _start_tournament(connection, tournament)
 
 
