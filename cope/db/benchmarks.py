@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
+from cope.core.benchmark import benchmark_hardware_key
 from cope.core.models import EngineArtifactSpec, EngineSpec, HardwareInfo
 
 
@@ -191,7 +192,16 @@ def register_benchmarker_connection(
     hw: HardwareInfo,
 ) -> BenchmarkerRecord:
     if benchmarker.hardware_key is not None and benchmarker.hardware_key != hardware_key:
-        raise ValueError("benchmarker credential is permanently bound to different hardware")
+        if (
+            benchmarker.hw is None
+            or benchmarker.machine_id != machine_id
+            or benchmark_hardware_key(
+                machine_id, benchmarker.hw.model_copy(update={"transparent_hugepages": None})
+            ) != benchmark_hardware_key(
+                machine_id, hw.model_copy(update={"transparent_hugepages": None})
+            )
+        ):
+            raise ValueError("benchmarker credential is permanently bound to different hardware")
     connection.execute(
         """
         INSERT INTO benchmark_hardware (hardware_key, machine_id, hw, created_at)
@@ -220,7 +230,7 @@ def register_benchmarker_connection(
             hw.model_dump_json(),
             _utc_now(),
             benchmarker.id,
-            hardware_key,
+            benchmarker.hardware_key,
         ),
     )
     current = get_benchmarker(connection, benchmarker.id)
