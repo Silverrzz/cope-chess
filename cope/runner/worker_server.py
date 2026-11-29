@@ -253,6 +253,7 @@ async def run_worker_server(config: WorkerServerConfig) -> None:
             ping_interval=heartbeat_interval_s,
             ping_timeout=ping_timeout_s,
             close_timeout=1,
+            compression=None,
             max_queue=256,
             max_size=8 * 1024 * 1024,
         ):
@@ -1832,7 +1833,14 @@ class WorkerHandshakeServer:
         item = (progress, source)
         loop = self._loop
         if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(self._progress_queue.put_nowait, item)
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if current_loop is loop:
+                self._progress_queue.put_nowait(item)
+            else:
+                loop.call_soon_threadsafe(self._progress_queue.put_nowait, item)
             return
         self._persist_assignment_progress_batch((item,))
 
@@ -2797,7 +2805,7 @@ class WorkerEngineTransport:
         self._failure_reported = False
         self._clock_samples: dict[int, tuple[int, bool]] = {}
         self._active_searches: set[int] = set()
-        self._clock_lock = threading.Lock()
+        self._clock_lock = threading.Condition()
 
     def close(self) -> None:
         self._closed.set()
@@ -2855,6 +2863,15 @@ class WorkerEngineTransport:
             return None
         return sample[0]
 
+    def wait_for_search_update(self, engine_id: int, elapsed_ms: int | None, future: Future) -> None:
+        def changed():
+            sample = self._clock_samples.get(engine_id)
+            current = None if sample is None else sample[0]
+            return self._closed.is_set() or future.done() or current != elapsed_ms
+
+        with self._clock_lock:
+            self._clock_lock.wait_for(changed)
+
     def submit_engine_search(self, engine_id, position, command, info_handler, parse_result):
         async def search():
             await self._execute_engine_command(engine_id, position, None)
@@ -2870,6 +2887,8 @@ class WorkerEngineTransport:
         def completed(done):
             with self._pending_lock:
                 self._pending.discard(done)
+            with self._clock_lock:
+                self._clock_lock.notify_all()
 
         future.add_done_callback(completed)
         return future
@@ -3043,6 +3062,8 @@ class WorkerEngineTransport:
             if current is not None:
                 elapsed_ms = max(elapsed_ms, current[0])
             self._clock_samples[engine_id] = (elapsed_ms, running)
+            if current != (elapsed_ms, running):
+                self._clock_lock.notify_all()
 
     def _validate_engine_reply(
         self,

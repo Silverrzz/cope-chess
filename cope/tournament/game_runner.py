@@ -63,6 +63,7 @@ class GameRunner:
         move = None
         move_captured_at_timeout = False
         worker_clock_synced = False
+        use_worker_clock = self._use_worker_search_clock and engine.uses_worker_search_clock()
 
         clock.start_clock()
         engine.start_search(
@@ -70,16 +71,16 @@ class GameRunner:
             self._build_go_command(clock),
         )
         if self._on_clock_sync is not None:
-            self._on_clock_sync(side_to_move, True, _clock_remaining_ms(clock))
+            self._on_clock_sync(side_to_move, not use_worker_clock, _clock_remaining_ms(clock))
 
         try:
             while engine.is_searching():
                 worker_elapsed_ms = (
                     engine.get_worker_search_elapsed_ms()
-                    if self._use_worker_search_clock
-                    and engine.uses_worker_search_clock()
+                    if use_worker_clock
                     else None
                 )
+                sampled_elapsed_ms = worker_elapsed_ms
                 if worker_elapsed_ms is not None:
                     worker_elapsed_ms = max(
                         0,
@@ -106,7 +107,10 @@ class GameRunner:
                     worker_clock_synced = True
                 if self._on_tick is not None:
                     self._on_tick(side_to_move, remaining)
-                engine.wait_for_search(self._clock_probe_interval)
+                if use_worker_clock:
+                    engine.wait_for_search_update(sampled_elapsed_ms, self._clock_probe_interval)
+                else:
+                    engine.wait_for_search(self._clock_probe_interval)
 
             move = engine.get_search_move()
             if self._search_until_timeout:

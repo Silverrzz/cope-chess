@@ -460,6 +460,16 @@ class EngineInstance:
             return True
         return True
 
+    def wait_for_search_update(self, elapsed_ms: int | None, timeout: float) -> None:
+        future = self._search_future
+        if future is None:
+            return
+        wait_for_update = getattr(self._host, "wait_for_search_update", None)
+        if self._is_remote() and callable(wait_for_update):
+            wait_for_update(int(self._name), elapsed_ms, future)
+        else:
+            self.wait_for_search(timeout)
+
     def get_search_move(self) -> Turn:
         if self._search_future is None:
             raise RuntimeError(f"{self._name} has no active search")
