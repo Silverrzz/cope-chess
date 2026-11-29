@@ -586,7 +586,8 @@ class EngineInstance:
 
     def __del__(self):
         try:
-            self.close()
+            if not self._is_remote():
+                self.close()
         except Exception:
             pass
 

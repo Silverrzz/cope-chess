@@ -2842,6 +2842,7 @@ class WorkerEngineTransport:
         command: str,
         info_handler: Callable[[str], None] | None = None,
     ) -> EngineCommandOutput:
+        self._require_game_thread()
         with self._pending_lock:
             if self._closed.is_set():
                 raise RuntimeError("worker transport closed")
@@ -2899,6 +2900,7 @@ class WorkerEngineTransport:
             self._active_searches.add(engine_id)
 
     def stop_engine_search(self, engine_id: int) -> None:
+        self._require_game_thread()
         with self._clock_lock:
             self._active_searches.discard(engine_id)
         if self._closed.is_set():
@@ -2908,6 +2910,14 @@ class WorkerEngineTransport:
             self._loop,
         )
         future.result()
+
+    def _require_game_thread(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if loop is self._loop:
+            raise RuntimeError("Synchronous worker commands cannot run on the worker event loop")
 
     async def _send_engine_stop(self, engine_id: int) -> None:
         assignment = self._assignment.assignment
