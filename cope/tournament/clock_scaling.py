@@ -9,8 +9,8 @@ from cope.core.models import IncrementTimeControl, MoveTimeControl, MovesToGoTim
 
 @dataclass(frozen=True)
 class SideClock:
-    reference_nps: int
-    worker_nps: int
+    reference_nps: int | None
+    worker_nps: int | None
     control: IncrementTimeControl | MoveTimeControl | MovesToGoTimeControl
 
 
@@ -26,8 +26,15 @@ def _scaled_ms(milliseconds: int, scale: Fraction) -> int:
     return (2 * milliseconds * scale.numerator + scale.denominator) // (2 * scale.denominator)
 
 
-def _shared_scale(white_reference: int, white_worker: int, black_reference: int, black_worker: int) -> Fraction:
-    return (Fraction(white_reference, white_worker) + Fraction(black_reference, black_worker)) / 2
+def _shared_scale(white_reference: int | None, white_worker: int | None, black_reference: int | None, black_worker: int | None) -> Fraction:
+    scales = []
+    for reference, worker in ((white_reference, white_worker), (black_reference, black_worker)):
+        if reference is None and worker is None:
+            continue
+        if reference is None or worker is None or reference <= 0 or worker <= 0:
+            raise ValueError("Clock calibration requires paired positive benchmark measurements")
+        scales.append(Fraction(reference, worker))
+    return sum(scales, Fraction()) / len(scales) if scales else Fraction(1)
 
 
 def shared_clock_scale(calibration) -> Fraction:
@@ -38,6 +45,11 @@ def shared_clock_scale(calibration) -> Fraction:
 
 
 def _profile(connection, tournament, key, engines):
+    if any(engine is None for engine in engines.values()):
+        return None
+    engines = {engine_id: engine for engine_id, engine in engines.items() if engine.distribution == "managed"}
+    if not engines:
+        return {}
     engine_ids = sorted(engines)
     rows = connection.execute(
         """SELECT version_id, build_hash, artifact_sha256, nps FROM tournament_clock_profiles
@@ -74,8 +86,13 @@ def _pin_verified_profile(connection, tournament, key, rows, expected_count):
 
 
 def pin_clock_profile(connection, tournament, key, engines):
-    if any(engine is None or engine.distribution != "managed" or engine.artifact is None for engine in engines.values()):
+    if any(engine is None for engine in engines.values()):
         return None
+    engines = {engine_id: engine for engine_id, engine in engines.items() if engine.distribution == "managed"}
+    if any(engine.artifact is None for engine in engines.values()):
+        return None
+    if not engines:
+        return {}
     pinned = connection.execute(
         """SELECT version_id, build_hash, artifact_sha256, nps FROM tournament_clock_profiles
            WHERE tournament_id = ? AND hardware_key = ? AND version_id = ANY(?)""",
@@ -122,6 +139,9 @@ def calibrate_game(connection, tournament, game, worker, engines, hardware_score
     base = tournament.config.time_control
     scores = []
     for engine_id in (game.white_engine_id, game.black_engine_id):
+        if engines[engine_id].distribution == "worker_local":
+            scores.append((None, None))
+            continue
         score = hardware_scores.get(engine_id)
         reference_nps = reference[engine_id]
         if score is None or score.benchmark_nps != reference_nps or score.worker_nps <= 0:

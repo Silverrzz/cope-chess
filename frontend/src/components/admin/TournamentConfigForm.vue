@@ -108,9 +108,6 @@ function validate(): string {
   if (config.value.clock_reference_hardware_key && (
     control.category === 'movenodes'
   )) return 'Hardware-scaled clocks require a time-based control.'
-  if (config.value.clock_reference_hardware_key && props.seed.engine_options.some((engine) =>
-    config.value.participants.includes(engine.id) && engine.distribution === 'worker_local'
-  )) return 'Hardware-scaled clocks require managed builds for every participant.'
   if (control.category === 'increment' && (control.initial_ms <= 0 || control.increment_ms < 0)) return 'Enter a positive initial time and a non-negative increment.'
   if (control.category === 'movetime' && control.move_time_ms <= 0) return 'Time per move must be greater than zero.'
   if (control.category === 'movestogo' && (control.initial_ms <= 0 || !Number.isInteger(control.moves_to_go) || control.moves_to_go < 1)) return 'Enter a positive clock time and move quota.'
@@ -172,7 +169,7 @@ function submit(): void {
               {{ profile.hw.cpu_model }} · {{ profile.hw.physical_cores }} cores · {{ profile.hardware_key.slice(0, 8) }}
             </option>
           </select>
-          <small v-if="config.clock_reference_hardware_key || (seed.is_new && config.rated)">New rated tournaments use hardware-scaled clocks. Workers measure the matching benchmark locally; the allowance is unchanged.</small>
+          <small v-if="config.clock_reference_hardware_key || (seed.is_new && config.rated)">Managed-engine benchmarks scale both clocks equally. Against a private engine, only the managed opponent determines the scale. Two private engines use the configured time control. The allowance is unchanged.</small>
         </label>
       </section>
 

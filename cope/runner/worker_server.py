@@ -2533,7 +2533,10 @@ class WorkerHandshakeServer:
             if tournament is None:
                 raise ProtocolValidationError("Assignment tournament no longer exists")
             if tournament.config.clock_reference_hardware_key is not None:
-                if assignment.benchmark_reference is None or assignment.benchmark_reference.hardware_key != tournament.config.clock_reference_hardware_key:
+                if assignment.benchmark_reference is None:
+                    if any(engine.distribution == "managed" for engine in assignment.engines.values()):
+                        raise ProtocolValidationError("Assignment clock reference is missing")
+                elif assignment.benchmark_reference.hardware_key != tournament.config.clock_reference_hardware_key:
                     raise ProtocolValidationError("Assignment clock reference mismatch")
                 calibration = calibrate_game(
                     connection, tournament, game, worker, assignment.engines, ready.hardware_scores,

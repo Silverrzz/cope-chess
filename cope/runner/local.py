@@ -516,7 +516,7 @@ def _next_tournament_worker_assignment(
         benchmark_reference = GameBenchmarkReferenceRecord(
             hardware_key=tournament.config.clock_reference_hardware_key,
             engine_nps=reference_nps,
-        )
+        ) if reference_nps else None
     else:
         benchmark_reference = get_common_benchmark_reference(connection, managed_engines) if managed_engines else None
     if managed_engines and benchmark_reference is None:
