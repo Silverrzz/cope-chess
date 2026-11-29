@@ -169,7 +169,7 @@ const chartLabel = computed(() => ({
   version: 'Elo over time for this version',
 })[ratingMode.value])
 const chartDescription = computed(() => ({
-  releases: 'Release progression in version order for numbered releases, otherwise by source date. Temporary builds and strength variants have separate views.',
+  releases: '',
   strength: 'Deliberately adjusted versions, separate from release progression. R variants run from more random to less random, grouped by base version; other variants use source date.',
   builds: 'Temporary, development and experimental builds in source-date order. Each point is independent, not a release progression.',
   version: 'Rating updates for the selected version over time.',
@@ -437,8 +437,8 @@ async function load(): Promise<void> {
               <div v-if="ratingMode === 'version'"><dt>Peak</dt><dd>{{ Math.round(selectedRating.peak_elo).toLocaleString() }}</dd></div>
             </dl>
           </div>
-          <p id="rating-chart-description" class="chart-description">{{ chartDescription }}</p>
-          <svg aria-describedby="rating-chart-description" class="elo-chart" :viewBox="'0 0 ' + ratingChart.width + ' ' + ratingChart.height" role="group" :aria-label="chartLabel" @mouseleave="focusedPoint = null">
+          <p v-if="chartDescription" id="rating-chart-description" class="chart-description">{{ chartDescription }}</p>
+          <svg :aria-describedby="chartDescription ? 'rating-chart-description' : undefined" class="elo-chart" :viewBox="'0 0 ' + ratingChart.width + ' ' + ratingChart.height" role="group" :aria-label="chartLabel" @mouseleave="focusedPoint = null">
             <g v-for="tick in ratingChart.ticks" :key="tick.value">
               <line :x1="ratingChart.left" :x2="ratingChart.right" :y1="tick.y" :y2="tick.y" />
               <text :x="ratingChart.left - 8" :y="tick.y + 4" text-anchor="end">{{ tick.value }}</text>
