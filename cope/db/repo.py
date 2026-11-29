@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Iterable
 
+from cope.core.stream import uci_move_extras
 from cope.engine_dockerfiles import engine_build_hash
 from cope.db.donors import preserve_worker_donor_history, record_game_donor
 from cope.variants import create_board, get_variant
@@ -127,6 +128,9 @@ class MoveRecord:
     clock_after_ms: int
     engine_version_id: int | None
     position_fen: str | None = None
+    wdl: tuple[int, int, int] | None = None
+    sq_eval: str | None = None
+    sq_score: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2337,6 +2341,7 @@ def record_move(
 ) -> MoveRecord:
     if (assignment_id is None) != (assignment_key is None):
         raise ValueError("assignment id and key must be provided together")
+    wdl, sq_eval, sq_score = uci_move_extras(info_line)
     values = (
         game_id,
         ply,
@@ -2352,21 +2357,23 @@ def record_move(
         nps,
         hashfull,
         pv,
-        info_line,
         time_ms,
         clock_after_ms,
         engine_version_id,
         position_fen,
+        *(wdl or (None, None, None)),
+        sq_eval,
+        sq_score,
     )
     if assignment_id is None:
         cursor = connection.execute(
             """
             INSERT INTO moves (
               game_id, ply, uci, san, is_book, eval_cp, eval_mate, score_bound,
-              depth, seldepth, nodes, nps, hashfull, pv, info_line, time_ms, clock_after_ms,
-              engine_version_id, position_fen
+              depth, seldepth, nodes, nps, hashfull, pv, time_ms, clock_after_ms,
+              engine_version_id, position_fen, wdl_wins, wdl_draws, wdl_losses, sq_eval, sq_score
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             values,
         )
@@ -2375,10 +2382,10 @@ def record_move(
             """
             INSERT INTO moves (
               game_id, ply, uci, san, is_book, eval_cp, eval_mate, score_bound,
-              depth, seldepth, nodes, nps, hashfull, pv, info_line, time_ms, clock_after_ms,
-              engine_version_id, position_fen
+              depth, seldepth, nodes, nps, hashfull, pv, time_ms, clock_after_ms,
+              engine_version_id, position_fen, wdl_wins, wdl_draws, wdl_losses, sq_eval, sq_score
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             WHERE EXISTS (
               SELECT 1 FROM game_assignments
               WHERE id = ? AND assignment_key = ? AND game_id = ?
@@ -2409,6 +2416,9 @@ def record_move(
         clock_after_ms=clock_after_ms,
         engine_version_id=engine_version_id,
         position_fen=position_fen,
+        wdl=wdl,
+        sq_eval=sq_eval,
+        sq_score=sq_score,
     )
 
 
@@ -5632,6 +5642,9 @@ def _tournament_match_from_row(row: sqlite3.Row) -> TournamentMatchRecord:
 
 
 def _move_from_row(row: sqlite3.Row) -> MoveRecord:
+    info_line = row["info_line"]
+    legacy_wdl, legacy_sq_eval, legacy_sq_score = uci_move_extras(info_line)
+    wins, draws, losses = row["wdl_wins"], row["wdl_draws"], row["wdl_losses"]
     return MoveRecord(
         game_id=row["game_id"],
         ply=row["ply"],
@@ -5647,11 +5660,14 @@ def _move_from_row(row: sqlite3.Row) -> MoveRecord:
         nps=row["nps"],
         hashfull=row["hashfull"],
         pv=row["pv"],
-        info_line=row["info_line"],
+        info_line=info_line,
         time_ms=row["time_ms"],
         clock_after_ms=row["clock_after_ms"],
         engine_version_id=row["engine_version_id"],
         position_fen=row["position_fen"],
+        wdl=(wins, draws, losses) if None not in (wins, draws, losses) else legacy_wdl,
+        sq_eval=row["sq_eval"] or legacy_sq_eval,
+        sq_score=row["sq_score"] or legacy_sq_score,
     )
 
 

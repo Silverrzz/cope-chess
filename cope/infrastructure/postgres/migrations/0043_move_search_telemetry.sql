@@ -1,0 +1,6 @@
+ALTER TABLE moves
+  ADD COLUMN wdl_wins SMALLINT,
+  ADD COLUMN wdl_draws SMALLINT,
+  ADD COLUMN wdl_losses SMALLINT,
+  ADD COLUMN sq_eval TEXT,
+  ADD COLUMN sq_score TEXT;

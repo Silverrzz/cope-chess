@@ -17,6 +17,9 @@ MAX_UCI_INFO_LINE = 4096
 WORKER_COMMAND_ELAPSED_PREFIX = "info string cope-worker-command-elapsed-ms "
 _SECRET_QUEEN_SCORE = r"(?:cp:-?[0-9]{1,6}|mate:-?[1-9][0-9]{0,4}|win|loss)"
 _SECRET_QUEEN_EVALUATION = re.compile(rf"{_SECRET_QUEEN_SCORE},{_SECRET_QUEEN_SCORE},[0-8],[0-8]")
+_MOVE_WDL = re.compile(r"(?<!\S)wdl\s+([0-9]{1,4})\s+([0-9]{1,4})\s+([0-9]{1,4})(?=\s|$)")
+_MOVE_SQ_EVAL = re.compile(rf"(?<!\S)sq_eval\s+({_SECRET_QUEEN_EVALUATION.pattern})(?=\s|$)")
+_MOVE_SQ_SCORE = re.compile(rf"(?<!\S)sq_score\s+({_SECRET_QUEEN_SCORE})(?=\s|$)")
 
 
 class StreamProtocolError(ValueError):
@@ -147,6 +150,20 @@ def is_search_info_line(line: str, *, allow_partial: bool = False, allow_statist
         key in {"depth", "nodes", "nps"} and value.isdecimal()
         for key, value in zip(fields, fields[1:])
     )
+
+
+def uci_move_extras(line: str | None) -> tuple[tuple[int, int, int] | None, str | None, str | None]:
+    if not line:
+        return None, None, None
+    fields = re.split(r"\s+pv\s+", line, maxsplit=1)[0]
+    wdl = None
+    if match := _MOVE_WDL.search(fields):
+        wins, draws, losses = map(int, match.groups())
+        if max(wins, draws, losses) <= 1000:
+            wdl = wins, draws, losses
+    sq_eval = _MOVE_SQ_EVAL.search(fields)
+    sq_score = _MOVE_SQ_SCORE.search(fields)
+    return wdl, sq_eval.group(1) if sq_eval else None, sq_score.group(1) if sq_score else None
 
 
 def worker_command_elapsed_line(elapsed_ms: int) -> str:

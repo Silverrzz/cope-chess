@@ -3267,7 +3267,8 @@ def _move_payload(move: MoveRecord, root_fen: str | None, variant: str = "dfrc")
         "hashfull": hashfull,
         "pv": move.pv,
         "pv_san": pv_to_san(move.pv, root_fen, variant=variant),
-        "info_line": move.info_line,
+        "info_line": _move_info_line(move),
+        "wdl": move.wdl,
         "time_ms": move.time_ms,
         "clock_after_ms": move.clock_after_ms,
         "engine_version_id": move.engine_version_id,
@@ -3674,7 +3675,8 @@ def _engine_data_for_move(move: MoveRecord | None, root_fen: str | None = None, 
         "nodes": f"{move.nodes:,}" if move.nodes is not None else "-",
         "hashfull": str(hashfull) if hashfull is not None else "-",
         "eval": _eval_label(move),
-        "info": move.info_line or move.pv or "not recorded",
+        "info": _move_info_line(move) or "not recorded",
+        "wdl": move.wdl,
         "pv": move.pv or "not recorded",
         "pv_san": pv_to_san(move.pv, root_fen, variant=variant) if move.pv else "not recorded",
     }
@@ -3688,6 +3690,35 @@ def _eval_label(move: MoveRecord) -> str:
     if move.eval_cp is not None:
         return f"{prefix}{move.eval_cp / 100:+.2f}"
     return "-"
+
+
+def _move_info_line(move: MoveRecord) -> str | None:
+    if move.info_line:
+        return move.info_line
+    fields = [
+        f"{key} {value}" for key, value in (
+            ("depth", move.depth),
+            ("seldepth", move.seldepth),
+            ("nodes", move.nodes),
+            ("nps", move.nps),
+            ("hashfull", move.hashfull),
+            ("time", move.time_ms or None),
+            ("sq_eval", move.sq_eval),
+            ("sq_score", move.sq_score),
+        ) if value is not None
+    ]
+    if move.eval_mate is not None:
+        fields.append(f"score mate {move.eval_mate}")
+    elif move.eval_cp is not None:
+        fields.append(f"score cp {move.eval_cp}")
+    if (move.eval_mate is not None or move.eval_cp is not None) and move.score_bound:
+        fields.append(move.score_bound)
+    if move.wdl is not None:
+        wins, draws, losses = move.wdl
+        fields.append(f"wdl {wins} {draws} {losses}")
+    if move.pv:
+        fields.append(f"pv {move.pv}")
+    return f"info {' '.join(fields)}" if fields else None
 
 
 def _uci_info_int(line: str | None, key: str) -> int | None:

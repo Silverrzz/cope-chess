@@ -98,6 +98,7 @@ export interface MoveRecord {
   pv?: string | null
   pv_san?: string | null
   info_line?: string | null
+  wdl?: [number, number, number] | null
   time_ms?: number | null
   clock_after_ms?: number | null
   engine_version_id?: Identifier | null
