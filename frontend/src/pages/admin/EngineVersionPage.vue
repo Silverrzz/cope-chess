@@ -12,7 +12,7 @@ import EngineVersionMetadata from '@/components/admin/EngineVersionMetadata.vue'
 import InlineFeedback from '@/components/admin/InlineFeedback.vue'
 import StreamStatus from '@/components/ui/StreamStatus.vue'
 import { errorText, formatBytes, formatDate, formatNumber, humanize } from '@/components/admin/format'
-import type { Engine, EngineArtifact, EngineBenchmarkJob } from '@/components/admin/types'
+import type { Engine, EngineArtifact, EngineBenchmarkJob, TransparentHugepageInfo } from '@/components/admin/types'
 
 interface DockerfileEntry {
   path: string
@@ -28,6 +28,7 @@ interface BenchmarkHardwareProfile {
     logical_cores: number
     ram_gb: number
     gpu: string | null
+    transparent_hugepages?: TransparentHugepageInfo | null
   }
 }
 
@@ -613,6 +614,11 @@ onBeforeUnmount(() => {
 
           <dl class="benchmark-facts"><div><dt>Benchmarker</dt><dd>{{ currentBenchmark.benchmarker?.label ?? (currentBenchmark.status === 'succeeded' ? 'Manual entry' : 'Awaiting assignment') }}<small v-if="currentBenchmark.benchmarker">{{ humanize(currentBenchmark.benchmarker.status) }}</small></dd></div><div><dt>Hardware</dt><dd>{{ currentBenchmark.hardware ? `${currentBenchmark.hardware.cpu_model} · ${currentBenchmark.hardware.physical_cores} cores · ${currentBenchmark.hardware.ram_gb} GB` : 'Not reported' }}</dd></div><div><dt>Artifact</dt><dd v-if="currentBenchmark.result?.artifact_sha256"><code :title="currentBenchmark.result.artifact_sha256">{{ currentBenchmark.result.artifact_sha256.slice(0, 16) }}…</code><small>{{ currentBenchmark.result.artifact_sha256 === version.artifact?.sha256 ? 'Matches published artifact' : 'Does not match published artifact' }}</small></dd><dd v-else>Not bound<small>Manual or legacy result</small></dd></div><div><dt>Elapsed</dt><dd>{{ elapsedText }}<small>{{ lastActivityText }}</small></dd></div><div><dt>Attempts</dt><dd>{{ currentBenchmark.attempt }}</dd></div></dl>
           <p v-if="currentBenchmark.error" class="benchmark-error">{{ currentBenchmark.error }}</p>
+          <dl v-if="currentBenchmark.hardware?.transparent_hugepages" class="benchmark-facts">
+            <div><dt>Transparent huge pages</dt><dd>{{ currentBenchmark.hardware.transparent_hugepages.enabled ?? 'Not reported' }}</dd></div>
+            <div><dt>Huge-page defragmentation</dt><dd>{{ currentBenchmark.hardware.transparent_hugepages.defrag ?? 'Not reported' }}</dd></div>
+            <div v-for="(policy, size) in currentBenchmark.hardware.transparent_hugepages.sizes" :key="size"><dt>Huge pages · {{ size }}</dt><dd>{{ policy }}</dd></div>
+          </dl>
           <section v-if="currentBenchmark.output || currentBenchmark.status !== 'succeeded'" class="benchmark-console" aria-labelledby="benchmark-console-title">
             <header>
               <span class="benchmark-console__title"><span class="benchmark-console__light" :class="`benchmark-console__light--${activityHealth.tone}`" aria-hidden="true" /><strong id="benchmark-console-title">{{ currentBenchmark.status === 'running' ? 'Live benchmark console' : 'Benchmark console' }}</strong></span>
@@ -638,7 +644,7 @@ onBeforeUnmount(() => {
           <div class="manual-benchmark-grid">
             <label class="field"><span>NPS</span><input v-model.number="manualNps" class="input" type="number" min="1" step="1" required autofocus></label>
             <label class="field"><span>Elapsed time (ms)</span><input v-model.number="manualElapsedMs" class="input" type="number" min="0" step="1" required></label>
-            <label class="field manual-benchmark-wide"><span>Hardware profile</span><select v-model="manualHardwareKey" class="input"><option v-for="profile in hardwareProfiles" :key="profile.hardware_key" :value="profile.hardware_key">{{ profile.hardware.cpu_model }} · {{ profile.hardware.physical_cores }} cores · {{ profile.hardware.ram_gb }} GB · {{ profile.machine_id }}</option><option value="new">Add a new hardware profile</option></select></label>
+            <label class="field manual-benchmark-wide"><span>Hardware profile</span><select v-model="manualHardwareKey" class="input"><option v-for="profile in hardwareProfiles" :key="profile.hardware_key" :value="profile.hardware_key">{{ profile.hardware.cpu_model }} · {{ profile.hardware.physical_cores }} cores · {{ profile.hardware.ram_gb }} GB · {{ profile.machine_id }} · Huge pages: {{ profile.hardware.transparent_hugepages?.enabled ?? 'Not reported' }} · {{ profile.hardware_key.slice(0, 8) }}</option><option value="new">Add a new hardware profile</option></select></label>
             <template v-if="manualHardwareKey === 'new'">
               <label class="field manual-benchmark-wide"><span>Machine identifier</span><input v-model="manualMachineId" class="input" maxlength="128" required placeholder="A stable name for this machine"></label>
               <label class="field manual-benchmark-wide"><span>CPU model</span><input v-model="manualCpuModel" class="input" required></label>

@@ -489,6 +489,11 @@ onBeforeUnmount(() => source?.close())
             <header><span><AppIcon name="server" :size="17" /></span><div><h2>Hardware profile</h2><p>Detected directly from the machine.</p></div></header>
             <dl v-if="data.worker.hw" class="compact-facts hardware-facts"><div><dt>Processor</dt><dd>{{ data.worker.hw.cpu_model }}</dd></div><div><dt>Topology</dt><dd>{{ data.worker.hw.physical_cores }} physical · {{ data.worker.hw.logical_cores }} logical</dd></div><div><dt>Memory</dt><dd>{{ formatResource(detectedMemoryMb) }}</dd></div><div><dt>Operating system</dt><dd>{{ data.worker.hw.os ?? 'Not reported' }}</dd></div><div v-if="data.worker.hw.gpu"><dt>GPU</dt><dd>{{ data.worker.hw.gpu }}</dd></div><div v-if="data.worker.hw.bench?.nps_probe"><dt>Benchmark</dt><dd>{{ formatNumber(data.worker.hw.bench.nps_probe) }} NPS</dd></div></dl>
             <div v-else class="system-empty">Hardware will appear after the first connection.</div>
+            <dl v-if="data.worker.hw?.os?.startsWith('Linux') || data.worker.hw?.transparent_hugepages" class="compact-facts hardware-facts">
+              <div><dt>Transparent huge pages</dt><dd>{{ data.worker.hw?.transparent_hugepages?.enabled ?? 'Not reported' }}</dd></div>
+              <div><dt>Huge-page defragmentation</dt><dd>{{ data.worker.hw?.transparent_hugepages?.defrag ?? 'Not reported' }}</dd></div>
+              <div v-for="(policy, size) in data.worker.hw?.transparent_hugepages?.sizes" :key="size"><dt>Huge pages · {{ size }}</dt><dd>{{ policy }}</dd></div>
+            </dl>
           </section>
           <section class="panel system-card">
             <header><span><AppIcon name="server" :size="17" /></span><div><h2>Worker-local engines</h2><p>Private binaries reported by this connection.</p></div></header>

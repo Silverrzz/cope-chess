@@ -649,6 +649,12 @@ class BenchInfo(StrictModel):
     nps_probe: int | None = Field(default=None, gt=0)
 
 
+class TransparentHugepageInfo(StrictModel):
+    enabled: Literal["always", "madvise", "never"] | None = None
+    defrag: Literal["always", "defer", "defer+madvise", "madvise", "never"] | None = None
+    sizes: dict[str, Literal["always", "madvise", "never", "inherit"]] = Field(default_factory=dict)
+
+
 class HardwareInfo(StrictModel):
     cpu_model: str = Field(min_length=1)
     physical_cores: int = Field(gt=0)
@@ -658,6 +664,7 @@ class HardwareInfo(StrictModel):
     gpu: str | None = None
     os: str = Field(min_length=1)
     python: str = Field(min_length=1)
+    transparent_hugepages: TransparentHugepageInfo | None = None
     bench: BenchInfo = Field(default_factory=BenchInfo)
 
     @model_validator(mode="after")

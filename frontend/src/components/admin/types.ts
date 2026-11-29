@@ -50,7 +50,7 @@ export interface EngineBenchmarkJob {
   error: string
   output: string
   benchmarker: { id: Id | null; label: string; status: string | null } | null
-  hardware: { cpu_model: string; physical_cores: number; logical_cores: number; ram_gb: number } | null
+  hardware: { cpu_model: string; physical_cores: number; logical_cores: number; ram_gb: number; transparent_hugepages?: TransparentHugepageInfo | null } | null
   result: { nps: number; elapsed_ms: number; recorded_at: string; artifact_sha256: string | null } | null
 }
 
@@ -174,6 +174,12 @@ export interface DonorWorker {
   retired: boolean
 }
 
+export interface TransparentHugepageInfo {
+  enabled: 'always' | 'madvise' | 'never' | null
+  defrag: 'always' | 'defer' | 'defer+madvise' | 'madvise' | 'never' | null
+  sizes: Record<string, 'always' | 'madvise' | 'never' | 'inherit'>
+}
+
 export interface Worker {
   id: Id
   label: string
@@ -196,6 +202,7 @@ export interface Worker {
     gpu?: string | null
     os?: string
     python?: string
+    transparent_hugepages?: TransparentHugepageInfo | null
     bench?: { nps_probe?: number | null }
   } | null
 }

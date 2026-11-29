@@ -11,7 +11,7 @@ import InlineFeedback from '@/components/admin/InlineFeedback.vue'
 import StatusBadge from '@/components/admin/StatusBadge.vue'
 import WorkerIdentities from '@/components/admin/WorkerIdentities.vue'
 import { errorText, formatDate } from '@/components/admin/format'
-import type { DonorWorker } from '@/components/admin/types'
+import type { DonorWorker, TransparentHugepageInfo } from '@/components/admin/types'
 import { useSessionStore } from '@/stores/session'
 
 interface WorkerListItem {
@@ -24,7 +24,7 @@ interface WorkerListItem {
   draining?: boolean
   work?: { summary: string; detail?: string; meta?: string; href?: string | null; abnormal?: boolean }
   machine?: { status: string; label: string; detail?: string }
-  hardware?: { reported: boolean; summary: string; detail: string; cores?: string; memory?: string }
+  hardware?: { reported: boolean; summary: string; detail: string; cores?: string; memory?: string; transparent_hugepages?: TransparentHugepageInfo | null }
 }
 
 interface BenchmarkerListItem {
@@ -34,7 +34,7 @@ interface BenchmarkerListItem {
   last_seen?: string | null
   machine_id?: string | null
   app_commit?: string | null
-  hardware?: { reported: boolean; summary: string; detail: string }
+  hardware?: { reported: boolean; summary: string; detail: string; transparent_hugepages?: TransparentHugepageInfo | null }
 }
 
 interface WorkerSnapshot {
@@ -297,7 +297,7 @@ onBeforeUnmount(() => {
             <tr v-for="worker in workers" :key="worker.id" :class="{ 'worker-row--warning': worker.work?.abnormal }">
               <td><RouterLink :to="`/admin/workers/${worker.id}`"><strong>{{ worker.label }}</strong><small>#{{ worker.id }}<template v-if="worker.donor_name"> · {{ worker.donor_name }}</template></small></RouterLink></td>
               <td><StatusBadge :status="worker.status" /></td>
-              <td><span>{{ worker.hardware?.summary ?? 'Not reported' }}</span><small>{{ worker.hardware?.detail }}</small></td>
+              <td><span>{{ worker.hardware?.summary ?? 'Not reported' }}</span><small>{{ worker.hardware?.detail }}</small><small v-if="worker.hardware?.transparent_hugepages">Huge pages: {{ worker.hardware.transparent_hugepages.enabled ?? 'Not reported' }}</small></td>
               <td><span class="state-label">{{ worker.machine?.label ?? 'Unknown' }}</span></td>
               <td>{{ formatDate(worker.last_seen) }}</td>
               <td class="row-actions"><RouterLink class="button button--ghost button--small" :to="`/admin/workers/${worker.id}`">Open</RouterLink><button v-if="worker.worker_identity_id" class="button button--secondary button--small" type="button" :disabled="draining === worker.id" @click="setDrain(worker)">{{ worker.draining ? 'Resume' : 'Drain' }}</button><template v-else><button class="button button--danger button--small" type="button" :disabled="revoking === worker.id" @click="revoke(worker)">{{ revoking === worker.id ? 'Revoking…' : 'Revoke' }}</button><button class="icon-button icon-button--danger" type="button" :disabled="deleting === worker.id" :aria-label="`Delete ${worker.label}`" @click="remove(worker)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3m2 0-1 13H8L7 7m3 4v5m4-5v5" /></svg></button></template></td>
@@ -332,7 +332,7 @@ onBeforeUnmount(() => {
             <tr v-for="benchmarker in benchmarkers" :key="benchmarker.id">
               <td class="identity-cell"><strong>{{ benchmarker.label }}</strong><small>#{{ benchmarker.id }}</small></td>
               <td><StatusBadge :status="benchmarker.status" /></td>
-              <td><span>{{ benchmarker.hardware?.summary ?? 'Not reported' }}</span><small>{{ benchmarker.hardware?.detail }}</small></td>
+              <td><span>{{ benchmarker.hardware?.summary ?? 'Not reported' }}</span><small>{{ benchmarker.hardware?.detail }}</small><small v-if="benchmarker.hardware?.transparent_hugepages">Huge pages: {{ benchmarker.hardware.transparent_hugepages.enabled ?? 'Not reported' }}</small></td>
               <td><code>{{ benchmarker.machine_id?.slice(0, 12) ?? '-' }}</code></td>
               <td><code>{{ shortVersion(benchmarker.app_commit) }}</code></td>
               <td>{{ formatDate(benchmarker.last_seen) }}</td>

@@ -22,6 +22,8 @@ def benchmark_hardware_key(machine_id: str, hw: HardwareInfo) -> str:
         "physical_cores": hw.physical_cores,
         "ram_mb": hw.total_ram_mb,
     }
+    if hw.transparent_hugepages is not None:
+        identity["transparent_hugepages"] = hw.transparent_hugepages.model_dump(mode="json")
     encoded = json.dumps(
         identity,
         sort_keys=True,

@@ -38,6 +38,7 @@ from cope.core.models import (
     EngineSpec,
     EngineStop,
     HardwareInfo,
+    TransparentHugepageInfo,
     ToolJobAssignment,
     ToolJobComplete,
     ToolJobEngineResult,
@@ -437,6 +438,7 @@ async def _run_worker_connection(
     state: _WorkerConnectionState,
     managed: ManagedWorker | None = None,
 ) -> tuple[Path, str] | None:
+    state.hw = state.hw.model_copy(update={"transparent_hugepages": _detect_transparent_hugepages()})
     connection_config = _connection_config(config, state)
     hello_control = None
     hw = state.hw
@@ -2994,6 +2996,7 @@ def _detect_hardware(*, cpu_capacity: int | None = None) -> HardwareInfo:
         gpu=None,
         os=f"{platform.system()} {platform.release()}".strip(),
         python=platform.python_version(),
+        transparent_hugepages=_detect_transparent_hugepages(),
         bench=BenchInfo(),
     )
     LOG.info(
@@ -3006,6 +3009,36 @@ def _detect_hardware(*, cpu_capacity: int | None = None) -> HardwareInfo:
         hw.os,
     )
     return hw
+
+
+def _detect_transparent_hugepages() -> TransparentHugepageInfo | None:
+    if platform.system() != "Linux":
+        return None
+    root = Path("/sys/kernel/mm/transparent_hugepage")
+
+    def active_policy(path: Path, allowed: set[str]) -> str | None:
+        try:
+            value = path.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            return None
+        selected = re.findall(r"\[([^\[\]\s]+)\]", value)
+        return selected[0] if len(selected) == 1 and selected[0] in allowed else None
+
+    policies = {"always", "madvise", "never"}
+    enabled = active_policy(root / "enabled", policies)
+    defrag = active_policy(root / "defrag", policies | {"defer", "defer+madvise"})
+    sizes = {}
+    try:
+        for path in root.glob("hugepages-*kB/enabled"):
+            if re.fullmatch(r"hugepages-[1-9][0-9]*kB", path.parent.name):
+                policy = active_policy(path, policies | {"inherit"})
+                if policy is not None:
+                    sizes[path.parent.name.removeprefix("hugepages-")] = policy
+    except OSError:
+        pass
+    if enabled is None and defrag is None and not sizes:
+        return None
+    return TransparentHugepageInfo(enabled=enabled, defrag=defrag, sizes=sizes)
 
 
 def _process_cpu_ids() -> set[int] | None:

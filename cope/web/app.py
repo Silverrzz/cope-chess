@@ -2066,6 +2066,10 @@ def _worker_admin_payload(row: dict[str, Any]) -> dict[str, Any]:
             ),
             "cores": str(effective_cores),
             "memory": f"{worker.hw.ram_gb}GB",
+            "transparent_hugepages": (
+                worker.hw.transparent_hugepages.model_dump(mode="json")
+                if worker.hw.transparent_hugepages is not None else None
+            ),
         }
     return {
         "id": worker.id,
@@ -2093,6 +2097,10 @@ def _benchmarker_admin_payload(benchmarker) -> dict[str, Any]:
                 f"{benchmarker.hw.physical_cores} physical / "
                 f"{benchmarker.hw.logical_cores} logical cores · "
                 f"{benchmarker.hw.ram_gb}GB RAM"
+            ),
+            "transparent_hugepages": (
+                benchmarker.hw.transparent_hugepages.model_dump(mode="json")
+                if benchmarker.hw.transparent_hugepages is not None else None
             ),
         }
     return {
@@ -2151,6 +2159,10 @@ def _machine_hardware_payload(hardware) -> dict[str, Any]:
         ),
         "gpu": hardware.gpu,
         "os": hardware.os,
+        "transparent_hugepages": (
+            hardware.transparent_hugepages.model_dump(mode="json")
+            if hardware.transparent_hugepages is not None else None
+        ),
     }
 
 
@@ -2166,6 +2178,10 @@ def _worker_record_payload(worker) -> dict[str, Any]:
             "gpu": worker.hw.gpu,
             "os": worker.hw.os,
             "python": worker.hw.python,
+            "transparent_hugepages": (
+                worker.hw.transparent_hugepages.model_dump(mode="json")
+                if worker.hw.transparent_hugepages is not None else None
+            ),
             "bench": {
                 "nps_probe": worker.hw.bench.nps_probe,
             },
