@@ -7,7 +7,7 @@ COPY . .
 
 RUN make -j"$(nproc)" \
         CC=clang \
-        build=x86-64-avx2 \
+        build=x86-64-avx512icl \
         FLAGS="-pthread -lm -static" \
     && install -Dm755 Quanticade /opt/cope/engine \
     && strip /opt/cope/engine

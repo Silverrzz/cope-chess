@@ -6,7 +6,7 @@ ADD --checksum=sha256:2a7d2ef636767d2cf56bbae12cec42e72845156fc2607bf92bdcfc9c98
 COPY . .
 
 ENV CARGO_TERM_COLOR=never \
-    RUSTFLAGS="-C target-cpu=x86-64-v3"
+    RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+gfni,+avx512bw,+avx512vl,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512bitalg"
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \

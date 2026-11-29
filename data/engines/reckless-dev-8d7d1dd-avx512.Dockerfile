@@ -19,7 +19,7 @@ COPY . .
 ADD --checksum=sha256:7f587dfb1fe5d74d53909328afa6fd51650c8c7f45907602db7fbb1e52948c61 https://github.com/codedeliveryservice/RecklessNetworks/releases/download/networks/v60-7f587dfb.nnue /build/networks/v60-7f587dfb.nnue
 
 ENV CARGO_TERM_COLOR=never \
-    RUSTFLAGS="-C target-cpu=x86-64-v3"
+    RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+gfni,+avx512bw,+avx512vl,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512bitalg"
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \

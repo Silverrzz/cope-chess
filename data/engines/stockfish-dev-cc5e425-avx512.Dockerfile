@@ -6,9 +6,9 @@ ADD --checksum=sha256:684d0e60e71dc6a995cc5026fa623d46b96ae52931894609e981914cf3
 COPY . .
 
 RUN make -C src -j"$(nproc)" profile-build \
-        ARCH=x86-64-bmi2 \
+        ARCH=x86-64-avx512icl \
         COMP=gcc \
-        ENV_CXXFLAGS="-march=x86-64-v3 -mtune=generic" \
+        ENV_CXXFLAGS="-march=icelake-client -mtune=generic" \
         ENV_LDFLAGS="-static" \
     && install -Dm755 src/stockfish /opt/cope/engine \
     && strip /opt/cope/engine

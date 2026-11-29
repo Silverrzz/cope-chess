@@ -7,7 +7,7 @@ COPY . .
 
 ENV CARGO_TERM_COLOR=never \
     CARGO_NET_GIT_FETCH_WITH_CLI=true \
-    RUSTFLAGS="-C target-cpu=x86-64-v3 -Z tune-cpu=znver3 -Z location-detail=none -C target-feature=+crt-static"
+    RUSTFLAGS="-C target-cpu=x86-64-v4 -Z tune-cpu=znver4 -C target-feature=+gfni,+avx512ifma,+avx512bitalg,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512vpopcntdq,+crt-static -Z location-detail=none"
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
