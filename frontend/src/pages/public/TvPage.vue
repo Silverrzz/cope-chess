@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from '@/api/client'
-import ChessBoard from '@/components/chess/ChessBoard.vue'
-import type { Color, Variant } from '@/components/chess/chess'
-import type { CrossTableGame, GameRecord, MoveRecord, OpeningRecord, TimeControl } from '@/components/public/types'
+import ChessViewer from '@/components/chess/ChessViewer.vue'
+import MoveList from '@/components/chess/MoveList.vue'
+import EvaluationGraph from '@/components/chess/EvaluationGraph.vue'
+import EnginePanel from '@/components/public/EnginePanel.vue'
+import TournamentCrossTable from '@/components/public/TournamentCrossTable.vue'
+import { buildPositions, positionFen, type Color, type Variant } from '@/components/chess/chess'
+import type { CrossTableGame, EngineAnalysis, GameRecord, MoveRecord, OpeningRecord, TimeControl } from '@/components/public/types'
 import { tournamentPath } from '@/router/publicUrls'
 
 interface Channel {
@@ -38,7 +42,6 @@ const colour = ref('')
 const paired = ref(false)
 const paused = ref(false)
 const speed = ref(1)
-const flipped = ref(false)
 const spoilerFree = ref(false)
 const elapsed = ref(0)
 const error = ref('')
@@ -62,10 +65,7 @@ const gameLink = (id: string | number, gameId?: string | number) => source.value
   : tournamentPath(id, gameId ? { gameId } : {})
 const heroSide = (game: GameRecord): Color => isHero(game.white_engine_id) ? 'white' : 'black'
 const opponentName = (game: GameRecord) => heroSide(game) === 'white' ? game.black_name || '—' : game.white_name || '—'
-const orientation = computed<Color>(() => {
-  const side = playback.value ? heroSide(playback.value.game) : 'white'
-  return flipped.value ? side === 'white' ? 'black' : 'white' : side
-})
+const orientation = ref<Color>('white')
 const opponents = computed(() => [...new Set(channel.value?.games.map(opponentName) || [])].sort())
 const candidates = computed(() => [...(channel.value?.games || [])].filter(game => !watched.has(String(game.id))).sort((a, b) => {
   const priority = (game: GameRecord) => Number(Boolean(opponent.value) && opponentName(game) === opponent.value) * 4
@@ -90,11 +90,6 @@ const done = computed(() => Boolean(playback.value && !['live', 'assigned', 'pen
 const caughtUp = computed(() => !done.value && ply.value === playback.value?.moves.length)
 const finished = computed(() => done.value && ply.value === playback.value?.moves.length)
 const status = computed(() => paused.value ? 'Paused' : finished.value ? playback.value?.game.result || 'Finished' : caughtUp.value ? 'Live' : 'Replay')
-const currentMove = computed(() => visibleMoves.value.at(-1))
-const graph = computed(() => visibleMoves.value.flatMap((move, index) => {
-  const value = cp(move)
-  return value == null ? [] : [`${index ? 'L' : 'M'}${(index / Math.max(1, visibleMoves.value.length - 1) * 260).toFixed(1)},${(40 - Math.tanh(value * (move.ply % 2 ? 1 : -1) / 450) * 34).toFixed(1)}`]
-}).join(' ').replace(/^L/, 'M'))
 const totals = computed(() => (channel.value?.scores || []).reduce((value, row) => {
   value[row.result] += row.count
   return value
@@ -110,27 +105,72 @@ const matchups = computed(() => {
   }
   return [...rows.values()].sort((a, b) => b.win + b.draw + b.loss - a.win - a.draw - a.loss)
 })
-const lastFor = (side: Color) => [...visibleMoves.value].reverse().find(move => (move.ply % 2 === 1 ? 'white' : 'black') === side)
-const cp = (move?: { eval_cp?: number | null; eval_mate?: number | null } | null) => move?.eval_mate != null ? Math.sign(move.eval_mate) * 10000 : move?.eval_cp ?? null
-const evaluation = (move?: { eval_cp?: number | null; eval_mate?: number | null } | null, sign = 1) => {
-  if (move?.eval_mate != null) return `M${move.eval_mate * sign}`
-  if (move?.eval_cp == null) return '—'
-  const value = move.eval_cp * sign / 100
-  return `${value > 0 ? '+' : ''}${value.toFixed(2)}`
+const opening = computed(() => playback.value?.opening || { name: 'Start position', fen: 'startpos' })
+const graphStartPly = computed(() => {
+  const fields = opening.value.fen === 'startpos' ? [] : opening.value.fen.split(/\s+/)
+  return Math.max(0, (Number(fields[5] || 1) - 1) * 2 + (fields[1] === 'b' ? 1 : 0))
+})
+const moveSide = (index: number): Color => (graphStartPly.value + index) % 2 ? 'black' : 'white'
+const lastIndex = (side: Color) => {
+  const index = visibleMoves.value.length - 1
+  return index < 0 ? -1 : moveSide(index) === side ? index : index - 1
 }
-const focusedCp = computed(() => cp(currentMove.value) == null ? null : cp(currentMove.value)! * (currentMove.value!.ply % 2 ? 1 : -1))
-const barHeight = (value: number | null) => value == null ? 50 : 50 + 46 * Math.tanh(value / 450)
-const miniCp = (game: CrossTableGame) => {
-  const side = game.ply % 2 ? 'white' : 'black'
-  const value = cp(game.evaluations?.[side])
-  return value == null ? null : value * (side === 'white' ? 1 : -1)
+const lastFor = (side: Color) => visibleMoves.value[lastIndex(side)]
+const positions = computed(() => buildPositions(opening.value.fen, visibleMoves.value.map(move => move.uci), playback.value?.variant, visibleMoves.value.map(move => move.position_fen)))
+const currentPositionFen = ref('startpos')
+function analysisFor(side: Color): EngineAnalysis {
+  const index = lastIndex(side)
+  const move = visibleMoves.value[index]
+  if (!move) return {}
+  const value = move.eval_mate != null ? `#${move.eval_mate}` : move.eval_cp != null ? `${move.eval_cp >= 0 ? '+' : ''}${(move.eval_cp / 100).toFixed(2)}` : '—'
+  return { ...move, eval: value, root_fen: positions.value[index] ? positionFen(positions.value[index]!) : currentPositionFen.value }
 }
+const graphTeams = computed(() => [{ members: (['white', 'black'] as const).map((side, index) => ({
+  id: index, engine_id: index, name: playback.value?.game[`${side}_name`] || side, color: side === 'white' ? '#fff' : '#000',
+})) }])
+const graphSearches = computed(() => visibleMoves.value.map((move, index) => ({
+  ply: graphStartPly.value + index + 1, engine_id: moveSide(index) === 'white' ? 0 : 1, side: moveSide(index), analysis: move,
+})))
+const arenaElement = ref<HTMLElement | null>(null)
+const boardColumnElement = ref<HTMLElement | null>(null)
+let arenaFitFrame: number | undefined
+function scheduleArenaFit(): void {
+  if (arenaFitFrame !== undefined) window.cancelAnimationFrame(arenaFitFrame)
+  arenaFitFrame = window.requestAnimationFrame(() => { arenaFitFrame = undefined; void fitArenaToViewport() })
+}
+async function fitArenaToViewport(): Promise<void> {
+  await nextTick()
+  const arena = arenaElement.value
+  const column = boardColumnElement.value
+  const viewer = column?.querySelector<HTMLElement>('.viewer-shell')
+  const board = viewer?.querySelector<HTMLElement>('.board-mount')
+  if (!arena || !viewer || !board) return
+  const viewportHeight = window.visualViewport?.height ?? window.innerHeight
+  const top = arena.getBoundingClientRect().top + (document.fullscreenElement ? 0 : window.scrollY)
+  const availableHeight = Math.floor(viewportHeight - top - 8)
+  if (availableHeight <= 0) return
+  const rootFontSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
+  const style = getComputedStyle(arena)
+  const gap = Number.parseFloat(style.columnGap) || 12
+  const aspect = Number.parseFloat(style.getPropertyValue('--arena-board-aspect')) || 1
+  const stacked = window.matchMedia('(max-width: 58rem)').matches
+  const twoColumns = window.matchMedia('(max-width: 96rem)').matches
+  const widthLimit = stacked ? arena.clientWidth : twoColumns ? arena.clientWidth - 25 * rootFontSize - gap : arena.clientWidth - (22 + (Number.parseFloat(style.getPropertyValue('--arena-activity-rem')) || 28)) * rootFontSize - 2 * gap
+  const fit = () => {
+    const chrome = Math.max(0, viewer.getBoundingClientRect().height - board.getBoundingClientRect().height)
+    return Math.max(180, Math.min(42 * rootFontSize * Math.max(1, aspect), widthLimit, (availableHeight - chrome) * aspect))
+  }
+  arena.style.setProperty('--arena-content-height', `${availableHeight}px`)
+  arena.style.setProperty('--arena-board-size', `${fit()}px`)
+  arena.style.setProperty('--arena-board-size', `${fit()}px`)
+}
+watch([arenaElement, boardColumnElement, () => playback.value?.game.id], scheduleArenaFit, { flush: 'post' })
 function clock(side: Color): string {
   const control = playback.value?.time_control
   let value = lastFor(side)?.clock_after_ms ?? (control && 'initial_ms' in control ? control.initial_ms : null)
   if (value == null) return '—'
   const next = playback.value?.moves[ply.value]
-  if (!finished.value && next && (next.ply % 2 ? 'white' : 'black') === side) {
+  if (!finished.value && next && moveSide(ply.value) === side) {
     value -= Math.max(0, elapsed.value - (timings.value[ply.value - 1] || 0))
   }
   value = Math.max(0, value)
@@ -152,6 +192,7 @@ async function choose(id: string | number, tournamentId?: string | number): Prom
     if (request !== selection) return
     playback.value = value
     elapsed.value = 0
+    orientation.value = 'white'
     finishAt = 0
     paused.value = false
     watched.add(String(id))
@@ -215,7 +256,6 @@ function keyboard(event: KeyboardEvent): void {
   if (event.code === 'Space') { event.preventDefault(); paused.value = !paused.value }
   if (event.key === 'ArrowLeft') { event.preventDefault(); seek(ply.value - 1) }
   if (event.key === 'ArrowRight') { event.preventDefault(); seek(ply.value + 1) }
-  if (event.key.toLowerCase() === 'f') flipped.value = !flipped.value
 }
 watch(slug, () => {
   controller.abort()
@@ -244,175 +284,112 @@ onMounted(() => {
     } else finishAt = 0
   }, 100)
   window.addEventListener('keydown', keyboard)
+  window.addEventListener('resize', scheduleArenaFit)
+  window.visualViewport?.addEventListener('resize', scheduleArenaFit)
+  document.addEventListener('fullscreenchange', scheduleArenaFit)
 })
 onBeforeUnmount(() => {
   controller.abort(); selection++
   window.clearInterval(poll); window.clearInterval(ticker)
   window.removeEventListener('keydown', keyboard)
+  window.removeEventListener('resize', scheduleArenaFit)
+  window.visualViewport?.removeEventListener('resize', scheduleArenaFit)
+  document.removeEventListener('fullscreenchange', scheduleArenaFit)
+  if (arenaFitFrame !== undefined) window.cancelAnimationFrame(arenaFitFrame)
 })
 </script>
 
 <template>
-  <div ref="root" class="tv" :class="{ 'tv--channel': slug }">
-    <header class="tv-heading">
-      <div class="tv-title"><RouterLink v-if="slug" to="/tv" aria-label="All TV engines">TV</RouterLink><span v-if="source === 'production'" class="source-badge">Production</span><h1>{{ slug ? channel?.name || 'TV' : 'TV' }}</h1><span class="live-indicator" :class="{ offline: !connected }">{{ connected ? `${slug ? channel?.games.length || 0 : channels.length} ${slug ? 'live games' : 'engines live'}` : 'Reconnecting' }}</span></div>
-      <input v-if="!slug" v-model="search" type="search" placeholder="Find engine" aria-label="Find engine" />
-      <div v-else class="heading-actions"><button :aria-pressed="spoilerFree" @click="spoilerFree = !spoilerFree">{{ spoilerFree ? 'Spoilers hidden' : 'Spoilers shown' }}</button><button title="Fullscreen" @click="fullscreen">Fullscreen</button></div>
+  <div ref="root" class="page-container tournament-page tv-page">
+    <header class="tournament-heading">
+      <div class="tournament-heading__title">
+        <h1><RouterLink v-if="slug" to="/tv" class="tv-back">TV</RouterLink><span class="tournament-heading__name">{{ slug ? channel?.name || 'TV' : 'TV' }}</span></h1>
+        <div class="tournament-heading__meta"><span v-if="source === 'production'">Production</span><span class="live-indicator">{{ connected ? `${slug ? channel?.games.length || 0 : channels.length} ${slug ? 'live games' : 'engines live'}` : 'Reconnecting' }}</span><a v-if="playback" :href="gameLink(playback.game.tournament_id, playback.game.id)">{{ playback.tournament }} · {{ timeControl(playback.time_control) }} · #{{ playback.game.id }}</a></div>
+      </div>
+      <div v-if="slug" class="tournament-heading__controls tv-controls">
+        <button :aria-pressed="spoilerFree" @click="spoilerFree = !spoilerFree">{{ spoilerFree ? 'Spoilers hidden' : 'Spoilers shown' }}</button>
+        <button @click="fullscreen">Fullscreen</button>
+      </div>
+      <input v-else v-model="search" type="search" placeholder="Find engine" aria-label="Find engine" />
     </header>
-    <div v-if="error" class="tv-error" role="status">{{ error }} <button @click="refresh">Retry</button></div>
+    <div v-if="error" class="inline-error" role="status">{{ error }} <button @click="refresh">Retry</button></div>
     <p v-if="loading" class="tv-empty">Loading…</p>
     <template v-else-if="!slug">
-      <div class="channel-grid">
-        <RouterLink v-for="(item, index) in directory" :key="item.slug" :to="`/tv/${item.slug}`" class="channel-card">
-          <span class="channel-number">{{ String(index + 1).padStart(2, '0') }}</span><span class="channel-name">{{ item.name }}</span><span class="channel-count"><i />{{ item.live }} live</span><span class="channel-play" aria-hidden="true">↗</span>
-        </RouterLink>
-      </div>
+      <div class="channel-grid"><RouterLink v-for="item in directory" :key="item.slug" :to="`/tv/${item.slug}`" class="channel-card"><strong>{{ item.name }}</strong><span>{{ item.live }} live ↗</span></RouterLink></div>
       <p v-if="!directory.length" class="tv-empty">{{ search ? 'No matching engines' : 'No live engines' }}</p>
     </template>
-    <div v-else-if="channel" class="tv-layout">
-      <main class="tv-stage">
-        <div class="tv-filters">
-          <span>Prefer</span>
-          <select v-model="opponent" aria-label="Preferred opponent"><option value="">Any opponent</option><option v-for="name in opponents" :key="name">{{ name }}</option></select>
-          <select v-model="tournament" aria-label="Preferred tournament"><option value="">Any tournament</option><option v-for="item in channel.tournaments" :key="item.id" :value="String(item.id)">{{ item.name }}</option></select>
-          <select v-model="colour" aria-label="Preferred colour"><option value="">Either colour</option><option value="white">White</option><option value="black">Black</option></select>
-          <button :aria-pressed="paired" title="Play both halves from the opening at recorded move timings" @click="paired = !paired">Both halves {{ paired ? 'on' : 'off' }}</button>
+    <template v-else-if="channel">
+      <div class="tv-toolbar">
+        <div class="tournament-heading__pickers">
+          <label class="game-picker"><span>Prefer opponent</span><select v-model="opponent"><option value="">Any opponent</option><option v-for="name in opponents" :key="name">{{ name }}</option></select></label>
+          <label class="game-picker"><span>Prefer tournament</span><select v-model="tournament"><option value="">Any tournament</option><option v-for="item in channel.tournaments" :key="item.id" :value="String(item.id)">{{ item.name }}</option></select></label>
+          <label class="game-picker tv-colour"><span>Prefer colour</span><select v-model="colour"><option value="">Either colour</option><option value="white">White</option><option value="black">Black</option></select></label>
         </div>
-        <section v-if="playback" class="spotlight" :aria-busy="selecting">
-          <div class="game-caption"><a :href="gameLink(playback.game.tournament_id, playback.game.id)">{{ playback.tournament }}</a><span>{{ timeControl(playback.time_control) }} · {{ playback.variant }} · #{{ playback.game.id }}</span><b :class="{ 'is-live': caughtUp && !paused }">{{ status }}</b></div>
-          <div class="focus-layout">
-            <div class="focus-board">
-              <div class="board-with-eval">
-                <div class="eval-rail" :title="evaluation(currentMove, currentMove && currentMove.ply % 2 ? 1 : -1)" aria-label="White evaluation"><div :style="{ height: `${orientation === 'white' ? barHeight(focusedCp) : 100 - barHeight(focusedCp)}%` }" /></div>
-                <ChessBoard :key="playback.game.id" :fen="playback.opening?.fen || 'startpos'" :variant="playback.variant" :moves="visibleMoves.map(move => move.uci)" :san-moves="visibleMoves.map(move => move.san || move.uci)" :recorded-positions="visibleMoves.map(move => move.position_fen)" :orientation="orientation" :controls="false" :finished="finished" :label="`${playback.game.white_name} versus ${playback.game.black_name}`" />
-              </div>
-              <div class="transport"><button title="Restart from opening" @click="elapsed = 0; paused = false; finishAt = 0">↺</button><button title="Previous move (Left arrow)" @click="seek(ply - 1)">‹</button><button class="play-button" title="Play / pause (Space)" :aria-label="paused ? 'Play' : 'Pause'" @click="paused = !paused">{{ paused ? '▶' : 'Ⅱ' }}</button><button title="Next move (Right arrow)" @click="seek(ply + 1)">›</button><select v-model.number="speed" aria-label="Playback speed"><option :value="1">1×</option><option :value="2">2×</option><option :value="4">4×</option><option :value="8">8×</option></select><span>{{ Math.ceil((currentMove?.ply || 0) / 2) }}{{ currentMove?.ply && currentMove.ply % 2 === 0 ? '…' : '.' }} {{ currentMove?.san || '' }}</span><button title="Flip board (F)" @click="flipped = !flipped">Flip</button><button :disabled="selecting || (!candidates.length && !(paired && playback.pair_id && !watched.has(String(playback.pair_id))))" @click="nextGame">Next</button></div>
-              <input class="timeline" type="range" min="0" :max="playback.moves.length" :value="ply" aria-label="Move timeline" @input="seek(Number(($event.target as HTMLInputElement).value))" />
-              <div class="opening-caption"><span>{{ playback.opening?.name || 'Start position' }}</span><button v-if="playback.pair_id" :disabled="selecting" @click="choose(playback.pair_id)">Other half ↗</button></div>
-            </div>
-            <div class="engine-cards">
-              <article v-for="side in (['white', 'black'] as const)" :key="side" class="engine-card" :class="{ 'engine-card--hero': isHero(playback.game[`${side}_engine_id`]) }">
-                <header><span class="piece-dot" :class="side" /><span>{{ side === 'white' ? 'White' : 'Black' }}</span><b>{{ clock(side) }}</b></header>
-                <h2>{{ playback.game[`${side}_name`] }}</h2>
-                <strong class="engine-eval">{{ evaluation(lastFor(side), side === 'white' ? 1 : -1) }}</strong>
-                <dl><div><dt>Depth</dt><dd>{{ lastFor(side)?.depth ?? '—' }}</dd></div><div><dt>NPS</dt><dd>{{ lastFor(side)?.nps?.toLocaleString() ?? '—' }}</dd></div><div><dt>Nodes</dt><dd>{{ lastFor(side)?.nodes?.toLocaleString() ?? '—' }}</dd></div></dl>
-                <p v-if="lastFor(side)?.pv_san" class="pv" :title="lastFor(side)?.pv_san || ''">{{ lastFor(side)?.pv_san }}</p>
-              </article>
-              <div v-if="finished" class="result-card"><strong>{{ playback.game.result || playback.game.status }}</strong><span>{{ playback.game.termination }}</span></div>
-            </div>
-          </div>
-        </section>
-        <p v-else class="tv-empty">Waiting for a live game</p>
-        <section class="multiview"><header><h2>Live boards <span>{{ channel.games.length }}</span></h2><span v-if="spoilerFree">Positions hidden</span></header>
-          <div class="mini-grid"><button v-for="game in channel.games" :key="game.id" class="mini-game" :class="{ selected: game.id === playback?.game.id }" :aria-label="`Watch ${game.white_name} versus ${game.black_name} from the opening`" @click="choose(game.id)">
-            <div class="mini-heading"><strong>{{ opponentName(game) }}</strong><span>{{ heroSide(game) === 'white' ? '○' : '●' }} · {{ game.ply ? Math.ceil(game.ply / 2) : '—' }}</span></div>
-            <div v-if="!spoilerFree" class="mini-position"><ChessBoard :fen="game.fen" :variant="game.variant" :orientation="heroSide(game)" :last-move="game.last_move || ''" :controls="false" :coordinates="false" compact /><div class="mini-eval"><span :style="{ width: `${barHeight(miniCp(game))}%` }" /></div></div>
-            <div v-else class="mini-concealed"><span>▶</span><small>From opening</small></div>
-            <footer><span>#{{ game.id }}</span><span v-if="!spoilerFree">{{ evaluation(game.evaluations?.[game.ply % 2 ? 'white' : 'black'], game.ply % 2 ? 1 : -1) }}</span><span v-else>Live</span></footer>
-          </button></div>
-          <p v-if="!channel.games.length" class="tv-empty">No active games</p>
-        </section>
-      </main>
-      <aside class="tv-dashboard" aria-label="Engine performance">
-        <section v-if="visibleMoves.length" class="stat-card"><header><h2>Evaluation</h2><span>White perspective</span></header><svg viewBox="0 0 260 80" class="eval-graph" role="img" aria-label="Evaluation over watched moves"><path d="M0,40H260" class="graph-zero" /><path :d="graph" class="graph-line" /></svg></section>
+        <div class="tv-controls">
+          <span class="playback-state">{{ status }}</span>
+          <button :aria-pressed="paired" title="Play both halves at recorded move timings" @click="paired = !paired">Both halves</button>
+          <button v-if="playback?.pair_id" :disabled="selecting" @click="choose(playback.pair_id, playback.game.tournament_id)">Other half</button>
+          <button :disabled="!playback" :aria-label="paused ? 'Play' : 'Pause'" @click="paused = !paused">{{ paused ? 'Play' : 'Pause' }}</button>
+          <select v-model.number="speed" aria-label="Playback speed"><option :value="1">1×</option><option :value="2">2×</option><option :value="4">4×</option><option :value="8">8×</option></select>
+          <button :disabled="selecting || (!candidates.length && !(paired && playback?.pair_id && !watched.has(String(playback.pair_id))))" @click="nextGame">Next game</button>
+        </div>
+      </div>
+      <section v-if="playback" ref="arenaElement" class="arena" :class="{ 'arena--tak-reserves': playback.variant === 'tak' }" :aria-busy="selecting" aria-label="TV game arena">
+        <div class="engine-column">
+          <EnginePanel v-for="side in (['black', 'white'] as const)" :key="side" :variant="playback.variant" :side="side" :name="playback.game[`${side}_name`] || side" :engine-id="source === 'production' ? null : playback.game[`${side}_engine_id`]" :clock="clock(side)" :analysis="analysisFor(side)" :position-fen="currentPositionFen" :active="!finished && moveSide(ply) === side" />
+          <EvaluationGraph class="game-evaluation" :orientation="orientation" :searches="graphSearches" :teams="graphTeams" :selected-ply="ply" :start-ply="graphStartPly" :total-plies="visibleMoves.length" @seek="seek" />
+        </div>
+        <div ref="boardColumnElement" class="board-column">
+          <ChessViewer :key="playback.game.id" :variant="playback.variant" :opening="opening" :moves="spoilerFree ? visibleMoves : playback.moves" :model-value="ply" :finished="finished" :label="`${playback.game.white_name} versus ${playback.game.black_name}`" @update:model-value="seek" @position="currentPositionFen = $event.fen" @orientation="orientation = $event" />
+        </div>
+        <aside class="activity-column" aria-label="Moves and engine performance">
+          <MoveList class="arena-moves" :moves="(spoilerFree ? visibleMoves : playback.moves).map(move => move.san || move.uci)" :uci-moves="(spoilerFree ? visibleMoves : playback.moves).map(move => move.uci)" :fen="opening.fen" :variant="playback.variant" :book-plies="playback.moves.filter(move => move.is_book).length" :model-value="ply" @update:model-value="seek" />
+          <div class="tv-dashboard" aria-label="Engine performance">
         <section class="stat-card score-card"><header><h2>Current tournaments</h2><span>{{ channel.tournaments.length }}</span></header><div class="score-number">{{ score }}<small v-if="played">%</small></div><div class="score-label">Score · {{ played.toLocaleString() }} games</div><div class="wdl-bar"><span :style="{ flex: totals.win }" /><span :style="{ flex: totals.draw }" /><span :style="{ flex: totals.loss }" /></div><div class="wdl"><div><b>{{ totals.win }}</b><span>Wins</span></div><div><b>{{ totals.draw }}</b><span>Draws</span></div><div><b>{{ totals.loss }}</b><span>Losses</span></div></div></section>
         <section v-if="source !== 'production'" class="stat-card"><header><h2>By colour</h2></header><div v-for="side in (['white', 'black'] as const)" :key="side" class="colour-stat"><span class="piece-dot" :class="side" /><b>{{ side === 'white' ? 'White' : 'Black' }}</b><span>{{ channel.scores.filter(row => row.side === side && row.result === 'win').reduce((sum, row) => sum + row.count, 0) }} / {{ channel.scores.filter(row => row.side === side && row.result === 'draw').reduce((sum, row) => sum + row.count, 0) }} / {{ channel.scores.filter(row => row.side === side && row.result === 'loss').reduce((sum, row) => sum + row.count, 0) }}</span></div></section>
         <section class="stat-card"><header><h2>Opponents</h2><span>W / D / L</span></header><div v-for="row in matchups" :key="row.name" class="matchup"><span>{{ row.name }}</span><b>{{ row.win }} / {{ row.draw }} / {{ row.loss }}</b></div><p v-if="!matchups.length">No results yet</p></section>
         <section class="stat-card"><header><h2>On air</h2></header><a v-for="item in channel.tournaments" :key="item.id" class="on-air" :href="gameLink(item.id)"><strong>{{ item.name }}</strong><span>{{ timeControl(item.time_control) }} · {{ channel.games.filter(game => Number(game.tournament_id) === item.id).length }} live</span></a></section>
         <section v-if="!spoilerFree && channel.recent.length" class="stat-card"><header><h2>Latest results</h2></header><button v-for="game in channel.recent" :key="game.id" class="recent-result" @click="choose(game.id)"><span>{{ opponentName(game) }}</span><b>{{ game.result }}</b></button></section>
-      </aside>
-    </div>
+
+          </div>
+        </aside>
+      </section>
+      <p v-else class="tv-empty">Waiting for a live game</p>
+      <TournamentCrossTable :games="channel.games" :engine-filter="channel.name" :stream-state="connected ? 'live' : 'reconnecting'" :select-game="game => choose(game.id, game.tournament_id)" :selected-id="playback?.game.id" :hide-positions="spoilerFree" evaluation-bars />
+    </template>
   </div>
 </template>
 
+<style scoped src="@/styles/game-arena.css"></style>
 <style scoped>
-.tv { max-width: 1800px; margin: 0 auto; padding: 28px clamp(16px, 3vw, 48px); color: var(--color-text); background: var(--color-bg); min-height: calc(100dvh - 80px); }
-.tv:fullscreen { overflow: auto; max-width: none; }
-.tv-heading, .tv-title, .heading-actions, .tv-filters, .game-caption, .transport, .opening-caption, .mini-heading, .mini-game footer, .stat-card header, .multiview > header { display: flex; align-items: center; gap: 12px; }
-.tv-heading { justify-content: space-between; margin-bottom: 24px; flex-wrap: wrap; }
-.tv-title h1 { font-size: 27px; margin: 0; letter-spacing: -.8px; }
-.tv-title > a { border: 1px solid var(--color-border); padding: 5px 8px; border-radius: 5px; font-weight: 800; text-decoration: none; }
-.live-indicator { color: var(--color-success); font-size: 12px; font-weight: 600; }
-.live-indicator::before, .channel-count i { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 6px; }
-.source-badge { font-size: 10px; padding: 4px 7px; border: 1px solid var(--color-border); border-radius: 4px; color: var(--color-text-muted); }
-.offline { color: var(--color-warning); }
-button, select, input[type=search] { border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-text); border-radius: 6px; padding: 8px 10px; font: inherit; font-size: 12px; }
-button { cursor: pointer; }
-button:hover, button[aria-pressed=true] { background: var(--color-accent-soft); border-color: var(--color-accent); }
-button:disabled { opacity: .45; cursor: default; }
-button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 3px; }
-.channel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 16px; }
-.channel-card { display: grid; grid-template-columns: 1fr auto; gap: 26px 12px; padding: 26px; border: 1px solid var(--color-border); border-radius: 12px; background: var(--color-surface); text-decoration: none; color: inherit; transition: border-color .15s, transform .15s; }
-.channel-card:hover { border-color: var(--color-accent); transform: translateY(-2px); }
-.channel-number { font-family: var(--font-mono); color: var(--color-text-faint); font-size: 12px; grid-column: 1 / -1; }
-.channel-name { font-size: 25px; font-weight: 700; letter-spacing: -.7px; grid-column: 1 / -1; }
-.channel-count { font-size: 12px; color: var(--color-success); align-self: center; }
-.channel-play { font-size: 22px; }
-.tv-layout { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 24px; align-items: start; }
-.tv-stage { min-width: 0; }
-.tv-filters { flex-wrap: wrap; margin-bottom: 16px; gap: 8px; }
-.tv-filters > span { font-size: 11px; color: var(--color-text-muted); margin-right: 4px; }
-.tv-filters select { max-width: 230px; min-width: 0; }
-.tv-filters button { margin-left: auto; }
-.spotlight { padding: 16px; border-radius: 12px; background: var(--color-surface); border: 1px solid var(--color-border); }
-.game-caption { margin-bottom: 14px; font-size: 11px; flex-wrap: wrap; color: var(--color-text-muted); }
-.game-caption a { color: inherit; text-decoration: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.game-caption b { margin-left: auto; padding: 4px 7px; background: var(--color-surface-sunken); border-radius: 4px; color: var(--color-text); }
-.game-caption .is-live { color: var(--color-success); background: var(--color-success-soft); }
-.focus-layout { display: grid; grid-template-columns: minmax(0, 1fr) 210px; gap: 18px; }
-.focus-board { min-width: 0; }
-.board-with-eval { display: grid; grid-template-columns: 7px minmax(0, 1fr); gap: 8px; }
-.eval-rail { background: #252932; border-radius: 3px; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; border: 1px solid #737986; }
-.eval-rail > div { background: #f5f5ef; transition: height .4s; }
-.transport { gap: 5px; margin-top: 12px; }
-.transport button { min-width: 31px; }
-.transport .play-button { background: var(--color-text); color: var(--color-surface); }
-.transport > span { flex: 1; text-align: center; font-size: 12px; font-family: var(--font-mono); white-space: nowrap; }
-.timeline { width: 100%; accent-color: var(--color-accent); margin: 12px 0 4px; height: 5px; }
-.opening-caption { justify-content: space-between; font-size: 11px; color: var(--color-text-muted); min-height: 33px; }
-.opening-caption > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.opening-caption button { white-space: nowrap; border: 0; padding-right: 0; }
-.engine-cards { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.engine-card { padding: 16px; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-bg); min-width: 0; }
-.engine-card--hero { border-top: 3px solid var(--color-accent); }
-.engine-card header { display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--color-text-muted); }
-.engine-card header b { margin-left: auto; font-family: var(--font-mono); font-size: 18px; color: var(--color-text); font-variant-numeric: tabular-nums; }
-.piece-dot { display: inline-block; width: 9px; height: 9px; border: 1px solid #8a8d93; border-radius: 50%; flex-shrink: 0; }
-.piece-dot.white { background: #faf9f4; }.piece-dot.black { background: #242831; }
-.engine-card h2 { font-size: 15px; line-height: 1.4; margin: 17px 0 9px; overflow-wrap: anywhere; }
-.engine-eval { font-family: var(--font-mono); font-size: 28px; font-weight: 500; }
-.engine-card dl { margin: 16px 0 0; display: grid; gap: 7px; font-size: 11px; }
-.engine-card dl > div { display: flex; justify-content: space-between; gap: 8px; }
-dt { color: var(--color-text-muted); } dd { margin: 0; font-variant-numeric: tabular-nums; }
-.pv { font-size: 11px; line-height: 1.7; color: var(--color-text-muted); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; margin-bottom: 0; }
-.result-card { padding: 15px; display: grid; gap: 7px; text-align: center; background: var(--color-accent-soft); border-radius: 8px; }
-.result-card strong { font-size: 23px; }.result-card span { font-size: 11px; }
-.multiview { margin-top: 26px; }
-.multiview > header { justify-content: space-between; margin-bottom: 14px; }
-.multiview h2 { font-size: 14px; margin: 0; }.multiview h2 span { margin-left: 7px; color: var(--color-text-muted); font-weight: 400; }
-.multiview > header > span { font-size: 11px; color: var(--color-text-muted); }
-.mini-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
-.mini-game { text-align: left; padding: 10px; border-radius: 8px; overflow: hidden; min-width: 0; }
-.mini-game.selected { border-color: var(--color-accent); box-shadow: 0 0 0 1px var(--color-accent); }
-.mini-heading { justify-content: space-between; font-size: 11px; margin-bottom: 9px; }
-.mini-heading strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.mini-heading > span { white-space: nowrap; color: var(--color-text-muted); }
-.mini-position { pointer-events: none; }.mini-eval { height: 4px; background: #242831; border: 1px solid #8a8d93; margin-top: 5px; border-radius: 2px; overflow: hidden; }.mini-eval span { display: block; height: 100%; background: #f5f5ef; transition: width .4s; }
-.mini-game footer { justify-content: space-between; margin-top: 8px; font-size: 10px; color: var(--color-text-muted); }
-.mini-concealed { display: grid; place-content: center; text-align: center; gap: 8px; min-height: 80px; background: var(--color-surface-sunken); color: var(--color-text-muted); border-radius: 4px; }.mini-concealed small { font-size: 10px; }
-.tv-dashboard { display: grid; gap: 16px; }.stat-card { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 10px; padding: 18px; overflow: hidden; }
-.eval-graph { width: 100%; display: block; }.graph-zero { stroke: var(--color-border); stroke-dasharray: 3 4; }.graph-line { stroke: var(--color-accent); stroke-width: 2; fill: none; stroke-linejoin: round; }
-.stat-card header { justify-content: space-between; margin-bottom: 18px; }.stat-card h2 { font-size: 12px; margin: 0; font-weight: 650; }.stat-card header > span { font-size: 10px; color: var(--color-text-muted); }
-.score-number { font-size: 54px; line-height: 1; letter-spacing: -3px; font-weight: 650; }.score-number small { font-size: 22px; margin-left: 4px; letter-spacing: -1px; color: var(--color-text-muted); }.score-label { font-size: 11px; color: var(--color-text-muted); margin-top: 10px; }
-.wdl-bar { display: flex; height: 5px; gap: 2px; margin: 23px 0 14px; border-radius: 3px; overflow: hidden; background: var(--color-border); }.wdl-bar span:nth-child(1) { background: var(--color-success); }.wdl-bar span:nth-child(2) { background: #8a94a5; }.wdl-bar span:nth-child(3) { background: var(--color-danger); }
-.wdl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }.wdl > div { display: grid; gap: 4px; }.wdl b { font-size: 19px; font-variant-numeric: tabular-nums; }.wdl span { font-size: 10px; color: var(--color-text-muted); }
-.colour-stat { display: flex; align-items: center; gap: 8px; font-size: 11px; padding: 9px 0; }.colour-stat > span:last-child { margin-left: auto; font-family: var(--font-mono); font-size: 10px; }
-.matchup, .recent-result { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--color-border); font-size: 11px; }.matchup b { white-space: nowrap; font-family: var(--font-mono); font-size: 10px; font-weight: 400; }.matchup:last-child { border: 0; }
-.on-air { display: grid; gap: 6px; text-decoration: none; color: inherit; margin: 15px 0 0; font-size: 11px; }.on-air span { color: var(--color-text-muted); font-size: 10px; }
-.recent-result { width: 100%; border: 0; border-radius: 0; text-align: left; }.recent-result b { white-space: nowrap; }
-.tv-empty { padding: 70px 20px; text-align: center; color: var(--color-text-muted); font-size: 14px; }.tv-error { padding: 12px; margin-bottom: 16px; background: var(--color-warning-soft); color: var(--color-warning); border-radius: 8px; font-size: 12px; }
-@media (min-width: 1500px) { .focus-layout { grid-template-columns: minmax(0, 1fr) 240px; }.engine-card { padding: 22px; }.engine-card h2 { font-size: 18px; }.engine-card header b { font-size: 22px; } }
-@media (max-width: 1150px) { .tv-layout { grid-template-columns: minmax(0, 1fr) 250px; gap: 16px; }.focus-layout { grid-template-columns: minmax(0, 1fr); }.engine-cards { display: grid; grid-template-columns: 1fr 1fr; }.engine-card { padding: 12px; }.engine-card h2 { margin: 10px 0 5px; }.engine-card dl { grid-template-columns: 1fr 1fr; }.engine-card dl > div { display: grid; gap: 3px; }.pv { -webkit-line-clamp: 2; }.result-card { grid-column: 1 / -1; }.tv { padding: 20px; } }
-@media (max-width: 800px) { .tv-layout { grid-template-columns: minmax(0, 1fr); }.tv-dashboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }.tv-title { flex-wrap: wrap; }.tv-heading { gap: 14px; }.heading-actions { margin-left: auto; }.tv-filters select { flex: 1; max-width: none; }.tv-filters button { margin-left: 0; }.spotlight { padding: 10px; }.mini-grid { grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); } }
-@media (max-width: 450px) { .tv { padding: 14px 10px; }.tv-title h1 { font-size: 22px; }.live-indicator { font-size: 10px; }.transport { gap: 3px; }.transport button, .transport select { padding: 7px; min-width: 26px; }.transport > span { font-size: 10px; }.tv-dashboard { grid-template-columns: minmax(0, 1fr); }.game-caption a { max-width: 100%; }.engine-card header b { font-size: 16px; } }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.tv-page:fullscreen { overflow: auto; background: var(--color-bg); }
+.tv-back { padding: .25rem .4rem; border: 1px solid var(--color-border); border-radius: var(--radius-sm); font-size: .85rem; color: inherit; text-decoration: none; }
+.tournament-heading__meta { font-size: .7rem; color: var(--color-text-muted); }
+.tournament-heading__meta a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-indicator { color: var(--color-success); white-space: nowrap; }
+.tv-toolbar { display: flex; align-items: end; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+.tv-toolbar .game-picker { width: clamp(10rem, 15vw, 19rem); }
+.tv-toolbar .tv-colour { width: 8rem; }
+.tv-controls { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+.tv-controls button, .tv-controls select, .tv-toolbar select, input[type=search] { min-height: 2.35rem; padding: .4rem .65rem; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-surface); color: var(--color-text); font: inherit; font-size: .72rem; }
+.tv-controls button { cursor: pointer; }
+.tv-controls button[aria-pressed=true], .tv-controls button:hover { background: var(--color-accent-soft); border-color: var(--color-accent); }
+.tv-controls button:disabled { opacity: .45; cursor: default; }
+.playback-state { font-size: .7rem; color: var(--color-text-muted); margin-right: .3rem; }
+.tv-dashboard { display: flex; flex-direction: column; gap: .5rem; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; }
+.stat-card { padding: .65rem; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); flex-shrink: 0; min-width: 0; }
+.stat-card header { display: flex; align-items: center; justify-content: space-between; gap: .4rem; margin-bottom: .6rem; }
+.stat-card h2 { margin: 0; font-size: .75rem; }.stat-card header > span { font-size: .6rem; color: var(--color-text-muted); }
+.score-number { font-size: 2rem; line-height: 1.1; font-weight: 700; }.score-number small { font-size: 1rem; color: var(--color-text-muted); }
+.score-label { margin-top: .3rem; font-size: .65rem; color: var(--color-text-muted); }
+.wdl-bar { display: flex; height: 4px; gap: 2px; margin: .8rem 0 .6rem; overflow: hidden; border-radius: 2px; background: var(--color-border); }.wdl-bar span:nth-child(1) { background: var(--color-success); }.wdl-bar span:nth-child(2) { background: var(--color-text-faint); }.wdl-bar span:nth-child(3) { background: var(--color-danger); }
+.wdl { display: grid; grid-template-columns: repeat(3, 1fr); gap: .4rem; }.wdl > div { display: grid; gap: .2rem; }.wdl b { font-size: .9rem; }.wdl span { font-size: .6rem; color: var(--color-text-muted); }
+.matchup, .recent-result { display: flex; justify-content: space-between; gap: .5rem; padding: .45rem 0; border-bottom: 1px solid var(--color-border); font-size: .65rem; }.matchup > span, .recent-result > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.matchup b, .recent-result b { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 500; }.matchup:last-child { border: 0; }
+.colour-stat { display: flex; align-items: center; gap: .4rem; font-size: .65rem; padding: .4rem 0; }.colour-stat > span:last-child { margin-left: auto; }
+.piece-dot { display: inline-block; width: 8px; height: 8px; border: 1px solid #8a8d93; border-radius: 50%; }.piece-dot.white { background: #faf9f4; }.piece-dot.black { background: #242831; }
+.on-air { display: grid; gap: .3rem; margin-top: .6rem; font-size: .65rem; text-decoration: none; color: inherit; }.on-air span { color: var(--color-text-muted); }
+.recent-result { width: 100%; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }.recent-result:hover { color: var(--color-accent); }
+.channel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: .75rem; }.channel-card { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1.2rem; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); color: inherit; text-decoration: none; }.channel-card:hover { border-color: var(--color-accent); }.channel-card span { color: var(--color-success); font-size: .7rem; white-space: nowrap; }
+.tv-empty { padding: 3rem 1rem; text-align: center; color: var(--color-text-muted); }
+@media (max-width: 58rem) { .tv-toolbar .tournament-heading__pickers { flex-wrap: wrap; }.tv-toolbar .game-picker { flex: 1; width: auto; min-width: 8rem; }.tv-toolbar > * { width: 100%; } }
 </style>

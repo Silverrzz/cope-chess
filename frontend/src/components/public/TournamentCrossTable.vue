@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { RouterLink } from 'vue-router'
 import { useViewerSettings } from '@/composables/useViewerSettings'
 const { evaluationPerspective } = useViewerSettings()
 import { clockLabel, engineName, gameHref, statusLabel } from './format'
@@ -13,7 +14,18 @@ const props = defineProps<{
   engines?: Record<string, string>
   engineFilter?: string
   streamState: 'connecting' | 'live' | 'reconnecting' | 'closed'
+  selectGame?: (game: CrossTableGame) => void
+  selectedId?: string | number | undefined
+  hidePositions?: boolean
+  evaluationBars?: boolean
 }>()
+
+function evaluationWidth(game: CrossTableGame): number {
+  const side = game.ply % 2 ? 'white' : 'black'
+  const score = game.evaluations?.[side]
+  const value = score?.eval_mate != null ? Math.sign(score.eval_mate) * 10000 : score?.eval_cp ?? 0
+  return 50 + 46 * Math.tanh(value * (side === 'white' ? 1 : -1) / 450)
+}
 
 function name(game: CrossTableGame, side: 'white' | 'black'): string {
   return side === 'white'
@@ -74,12 +86,16 @@ function boardLabel(game: CrossTableGame): string {
     </header>
 
     <div v-if="games.length" class="cross-table__grid">
-      <RouterLink
+      <component
+        :is="selectGame ? 'button' : RouterLink"
         v-for="game in games"
         :key="game.id"
-        v-memo="[game.fen, game.last_move, game.ply, game.status, game.result, game.clocks_ms.white, game.clocks_ms.black, game.evaluations?.white?.eval_cp, game.evaluations?.white?.eval_mate, game.evaluations?.white?.score_bound, game.evaluations?.black?.eval_cp, game.evaluations?.black?.eval_mate, game.evaluations?.black?.score_bound, game.active_side, game.running]"
+        v-memo="[game.fen, game.last_move, game.ply, game.status, game.result, game.clocks_ms.white, game.clocks_ms.black, game.evaluations?.white?.eval_cp, game.evaluations?.white?.eval_mate, game.evaluations?.white?.score_bound, game.evaluations?.black?.eval_cp, game.evaluations?.black?.eval_mate, game.evaluations?.black?.score_bound, game.active_side, game.running, selectedId, hidePositions]"
         class="cross-game"
-        :to="gameHref(game)"
+        :class="{ 'cross-game--selected': selectedId === game.id }"
+        :to="selectGame ? undefined : gameHref(game)"
+        :type="selectGame ? 'button' : undefined"
+        @click="selectGame?.(game)"
         :aria-label="`Open ${boardLabel(game)}`"
       >
         <header class="cross-game__header">
@@ -90,19 +106,21 @@ function boardLabel(game: CrossTableGame): string {
         <div class="cross-game__player" :class="{ active: game.running && game.active_side === 'black' }">
           <span class="cross-game__piece cross-game__piece--black" aria-hidden="true"></span>
           <strong :title="name(game, 'black')">{{ name(game, 'black') }}</strong>
-          <span class="cross-game__metrics">
+          <span v-if="!hidePositions" class="cross-game__metrics">
             <span class="cross-game__eval" :data-winner="evaluationWinner(game, 'black')">{{ evaluation(game, 'black') }}</span>
             <span aria-hidden="true">|</span>
             <time>{{ clock(game, 'black') }}</time>
           </span>
         </div>
 
-        <CrossTableBoard :variant="variant" :fen="game.fen" :last-move="game.last_move || null" :label="boardLabel(game)" />
+        <CrossTableBoard v-if="!hidePositions" :variant="variant ?? (game as CrossTableGame & { variant?: Variant }).variant" :fen="game.fen" :last-move="game.last_move || null" :label="boardLabel(game)" />
+        <div v-else class="cross-game__concealed">From opening</div>
+        <div v-if="evaluationBars && !hidePositions" class="cross-game__bar" aria-label="White evaluation"><span :style="{ width: `${evaluationWidth(game)}%` }" /></div>
 
         <div class="cross-game__player" :class="{ active: game.running && game.active_side === 'white' }">
           <span class="cross-game__piece cross-game__piece--white" aria-hidden="true"></span>
           <strong :title="name(game, 'white')">{{ name(game, 'white') }}</strong>
-          <span class="cross-game__metrics">
+          <span v-if="!hidePositions" class="cross-game__metrics">
             <span class="cross-game__eval" :data-winner="evaluationWinner(game, 'white')">{{ evaluation(game, 'white') }}</span>
             <span aria-hidden="true">|</span>
             <time>{{ clock(game, 'white') }}</time>
@@ -111,9 +129,9 @@ function boardLabel(game: CrossTableGame): string {
 
         <footer>
           <span>{{ game.ply ? `Move ${Math.ceil(game.ply / 2)}` : 'Awaiting first move' }}</span>
-          <strong>Open game</strong>
+          <strong>{{ selectGame ? 'Watch' : 'Open game' }}</strong>
         </footer>
-      </RouterLink>
+      </component>
     </div>
 
     <div v-else class="cross-table__empty">
@@ -124,6 +142,11 @@ function boardLabel(game: CrossTableGame): string {
 </template>
 
 <style scoped>
+button.cross-game { font: inherit; text-align: left; cursor: pointer; }
+.cross-game--selected { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+.cross-game__concealed { display: grid; place-items: center; aspect-ratio: 1; background: var(--color-surface-sunken); color: var(--color-text-muted); font-size: .75rem; }
+.cross-game__bar { height: 4px; background: #242831; border: 1px solid #8a8d93; border-radius: 2px; overflow: hidden; }
+.cross-game__bar span { display: block; height: 100%; background: #f5f5ef; }
 .cross-table {
   overflow: hidden;
   border: 1px solid var(--color-border, #d5dbe1);

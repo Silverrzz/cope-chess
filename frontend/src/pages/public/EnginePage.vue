@@ -402,10 +402,12 @@ async function load(): Promise<void> {
             <span v-if="!data.family?.active || !data.engine.active" class="engine-availability">Unavailable</span>
           </div>
         </div>
-        <BaseButton :to="tvPath">Watch TV</BaseButton>
-        <div v-if="versionOptions.length" class="version-picker">
-          <span>Engine version</span>
-          <OptionPicker :model-value="engineId" :options="versionOptions" label="Engine version" icon="tag" :searchable="data.versions.length > 7" @update:model-value="selectVersion" />
+        <div class="engine-heading__actions">
+          <div v-if="versionOptions.length" class="version-picker">
+            <span>Engine version</span>
+            <OptionPicker :model-value="engineId" :options="versionOptions" label="Engine version" icon="tag" :searchable="data.versions.length > 7" @update:model-value="selectVersion" />
+          </div>
+          <BaseButton :href="tvPath" size="small">Watch TV</BaseButton>
         </div>
       </header>
 
@@ -519,6 +521,7 @@ async function load(): Promise<void> {
 .back-link:hover, .rating-link:hover { color: var(--color-accent); }
 .engine-heading { display: flex; align-items: end; justify-content: space-between; gap: 1.5rem; padding: .2rem 0 1rem; border-block-end: 1px solid var(--color-border); }
 .engine-heading__identity { min-width: 0; }
+.engine-heading__actions { display: flex; align-items: end; justify-content: end; gap: .65rem; flex-wrap: wrap; }
 .engine-heading h1 { font-size: clamp(2.4rem, 6vw, 4.35rem); letter-spacing: -.055em; line-height: .97; overflow-wrap: anywhere; }
 .engine-heading p { color: var(--color-text-muted); margin-block-start: .6rem; }
 .family-badges { display: flex; flex-wrap: wrap; gap: .35rem; margin: .65rem 0 0; padding: 0; list-style: none; }
