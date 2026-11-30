@@ -28,6 +28,7 @@ import {
   engineName,
   errorMessage,
   formatDate,
+  matchupLosLabel,
   moveEvaluation,
   moveNps,
   resultLabel,
@@ -174,7 +175,8 @@ const eloUnavailable = computed(() => publishedRating.value
 const standingRows = computed(() => {
   const summary = publishedRating.value
   const published = new Map(summary?.rows.map((row) => [String(row.engine_id), row.elo_after]))
-  return (data.value?.standings ?? []).map((standing) => {
+  const standings = data.value?.standings ?? []
+  return standings.map((standing, index) => {
     const final = published.get(String(standing.engine_id))
     const estimate = standing.provisional_rating
     const elo = final !== undefined
@@ -184,7 +186,12 @@ const standingRows = computed(() => {
           change: estimate.change,
           title: `Estimated from ${estimate.games} tournament games against rated opponents on ${estimate.rating_list}`,
         } : null
-    return { standing, elo }
+    const opponent = standings[index + 1]
+    const matchup = opponent && standing.head_to_head?.[String(opponent.engine_id)]
+    const losTitle = !opponent ? 'No engine below this row' : matchup?.played
+      ? `Estimated chance of being stronger than ${opponent.name}, based on head-to-head results (${matchup.wins} wins, ${matchup.draws} draws, ${matchup.losses} losses)`
+      : `No completed head-to-head games against ${opponent.name}`
+    return { standing, elo, los: matchupLosLabel(matchup), losTitle }
   })
 })
 const showElo = computed(() => Boolean(data.value?.tournament.config?.rated))
@@ -1403,9 +1410,9 @@ function forgetManualFollowPauseGame(): void {
           <header><div><h2 id="standings-title">Standings</h2></div></header>
           <div v-if="data.standings?.length" class="table-wrap">
             <table>
-              <thead><tr><th>Rank</th><th>Engine</th><th>Points</th><th>Score %</th><th>Played</th><th v-if="showElo">{{ eloHeading }}</th><th v-if="format === 'swiss'">Buchholz</th><th v-if="format === 'knockout'">Stage</th><th><span class="sr-only">View engine</span></th></tr></thead>
+              <thead><tr><th>Rank</th><th>Engine</th><th>Points</th><th>Score %</th><th>Played</th><th v-if="showElo">{{ eloHeading }}</th><th scope="col"><abbr title="Likelihood of superiority against the engine in the next row">LOS</abbr></th><th v-if="format === 'swiss'">Buchholz</th><th v-if="format === 'knockout'">Stage</th><th><span class="sr-only">View engine</span></th></tr></thead>
               <tbody>
-                <tr v-for="({ standing, elo }, index) in standingRows" :key="standing.engine_id">
+                <tr v-for="({ standing, elo, los, losTitle }, index) in standingRows" :key="standing.engine_id">
                   <td class="rank-cell">{{ index + 1 }}</td>
                   <td><RouterLink :to="enginePath(standing.engine_id)">{{ standing.name }}</RouterLink></td>
                   <td class="number-cell">{{ standing.points }}</td>
@@ -1418,6 +1425,7 @@ function forgetManualFollowPauseGame(): void {
                     </span>
                     <span v-else :title="eloUnavailable">—<span class="sr-only">{{ eloUnavailable }}</span></span>
                   </td>
+                  <td class="number-cell" :title="losTitle">{{ los }}</td>
                   <td v-if="format === 'swiss'" class="number-cell">{{ standing.buchholz ?? 0 }}</td>
                   <td v-if="format === 'knockout'" class="number-cell">{{ standing.stage ?? 0 }}</td>
                   <td class="action-cell"><RouterLink :to="enginePath(standing.engine_id)" :aria-label="`View ${standing.name}`">View</RouterLink></td>
