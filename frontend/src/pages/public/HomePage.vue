@@ -112,6 +112,7 @@ function progress(item: TournamentSummary): number {
           <h1>COPE Chess</h1>
           <p>{{ data.connected_workers }} workers connected, totalling {{ data.connected_cores }} cores and {{ data.live_games }} currently live games</p>
         </div>
+        <RouterLink to="/tv" class="home-tv">TV <span aria-hidden="true">↗</span></RouterLink>
       </section>
 
       <section class="section-stack" aria-labelledby="running-tournaments-title">
@@ -273,6 +274,9 @@ function progress(item: TournamentSummary): number {
   padding-block-end: var(--space-lg, 1.5rem);
   border-block-end: 1px solid var(--color-border, #d5dbe1);
 }
+
+.home-tv { display: inline-flex; align-items: center; gap: 2rem; padding: .8rem 1.2rem; border: 1px solid var(--color-border); border-radius: .6rem; background: var(--color-surface); color: var(--color-text); font-weight: 700; text-decoration: none; flex-shrink: 0; }
+.home-tv:hover { border-color: var(--color-accent); background: var(--color-accent-soft); }
 
 .home-heading h1,
 .home-heading p,

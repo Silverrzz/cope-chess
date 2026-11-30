@@ -8,11 +8,12 @@ import type { CrossTableGame, GameRecord, MoveRecord, OpeningRecord, TimeControl
 import { tournamentPath } from '@/router/publicUrls'
 
 interface Channel {
+  source?: 'production'
   name: string
   engine_ids: number[]
   games: Array<CrossTableGame & { variant: Variant }>
   tournaments: Array<{ id: number; name: string; variant: Variant; time_control: TimeControl }>
-  scores: Array<{ opponent: string; side: Color; result: 'win' | 'draw' | 'loss'; count: number }>
+  scores: Array<{ opponent: string; side: Color | null; result: 'win' | 'draw' | 'loss'; count: number }>
   recent: GameRecord[]
 }
 interface Playback {
@@ -27,6 +28,7 @@ interface Playback {
 const route = useRoute()
 const slug = computed(() => String(route.params.slug || ''))
 const channels = ref<Array<{ slug: string; name: string; live: number }>>([])
+const source = ref('')
 const channel = ref<Channel | null>(null)
 const playback = ref<Playback | null>(null)
 const search = ref('')
@@ -55,6 +57,9 @@ let finishAt = 0
 let lastTick = performance.now()
 const directory = computed(() => channels.value.filter(item => item.name.toLowerCase().includes(search.value.toLowerCase())))
 const isHero = (id: unknown) => channel.value?.engine_ids.includes(Number(id)) ?? false
+const gameLink = (id: string | number, gameId?: string | number) => source.value === 'production'
+  ? `https://cope-chess.live/tournaments/${id}${gameId ? `/games/${gameId}` : ''}`
+  : tournamentPath(id, gameId ? { gameId } : {})
 const heroSide = (game: GameRecord): Color => isHero(game.white_engine_id) ? 'white' : 'black'
 const opponentName = (game: GameRecord) => heroSide(game) === 'white' ? game.black_name || '—' : game.white_name || '—'
 const orientation = computed<Color>(() => {
@@ -138,11 +143,12 @@ function timeControl(control?: TimeControl): string {
   if (control.category === 'movenodes') return `${control.nodes.toLocaleString()} nodes`
   return `${control.moves_to_go}/${control.initial_ms / 60000}`
 }
-async function choose(id: string | number): Promise<void> {
+async function choose(id: string | number, tournamentId?: string | number): Promise<void> {
   const request = ++selection
   selecting.value = true
   try {
-    const value = await api.get<Playback>(`/api/tv/${encodeURIComponent(slug.value)}/games/${id}`, { signal: controller.signal })
+    const selected = [...(channel.value?.games || []), ...(channel.value?.recent || [])].find(game => game.id === id)
+    const value = await api.get<Playback>(`/api/tv/${encodeURIComponent(slug.value)}/games/${id}`, { signal: controller.signal, query: { tournament_id: tournamentId ?? selected?.tournament_id ?? playback.value?.game.tournament_id } })
     if (request !== selection) return
     playback.value = value
     elapsed.value = 0
@@ -159,7 +165,7 @@ async function choose(id: string | number): Promise<void> {
 async function nextGame(): Promise<void> {
   if (selecting.value) return
   const pair = playback.value?.pair_id
-  if (paired.value && pair && !watched.has(String(pair))) return choose(pair)
+  if (paired.value && pair && !watched.has(String(pair))) return choose(pair, playback.value?.game.tournament_id)
   const next = candidates.value[0]
   if (next) await choose(next.id)
 }
@@ -171,16 +177,17 @@ async function refresh(): Promise<void> {
   const request = selection
   try {
     if (!currentSlug) {
-      const value = await api.get<{ engines: typeof channels.value }>('/api/tv', { signal })
-      if (!signal.aborted) channels.value = value.engines
+      const value = await api.get<{ engines: typeof channels.value; source?: string }>('/api/tv', { signal })
+      if (!signal.aborted) { channels.value = value.engines; source.value = value.source || '' }
     } else {
       const value = await api.get<Channel>(`/api/tv/${encodeURIComponent(currentSlug)}`, { signal, query: { tournament_id: playback.value?.game.tournament_id } })
       if (signal.aborted) return
       channel.value = value
+      source.value = value.source || ''
       if (!playback.value) await nextGame()
       else if (!done.value && !selecting.value) {
         const id = playback.value.game.id
-        const detail = await api.get<Playback>(`/api/tv/${encodeURIComponent(currentSlug)}/games/${id}`, { signal })
+        const detail = await api.get<Playback>(`/api/tv/${encodeURIComponent(currentSlug)}/games/${id}`, { signal, query: { tournament_id: playback.value.game.tournament_id } })
         if (!signal.aborted && request === selection && playback.value?.game.id === id) playback.value = detail
       }
     }
@@ -248,7 +255,7 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" class="tv" :class="{ 'tv--channel': slug }">
     <header class="tv-heading">
-      <div class="tv-title"><RouterLink v-if="slug" to="/tv" aria-label="All TV engines">TV</RouterLink><h1>{{ slug ? channel?.name || 'TV' : 'TV' }}</h1><span class="live-indicator" :class="{ offline: !connected }">{{ connected ? `${slug ? channel?.games.length || 0 : channels.length} ${slug ? 'live games' : 'engines live'}` : 'Reconnecting' }}</span></div>
+      <div class="tv-title"><RouterLink v-if="slug" to="/tv" aria-label="All TV engines">TV</RouterLink><span v-if="source === 'production'" class="source-badge">Production</span><h1>{{ slug ? channel?.name || 'TV' : 'TV' }}</h1><span class="live-indicator" :class="{ offline: !connected }">{{ connected ? `${slug ? channel?.games.length || 0 : channels.length} ${slug ? 'live games' : 'engines live'}` : 'Reconnecting' }}</span></div>
       <input v-if="!slug" v-model="search" type="search" placeholder="Find engine" aria-label="Find engine" />
       <div v-else class="heading-actions"><button :aria-pressed="spoilerFree" @click="spoilerFree = !spoilerFree">{{ spoilerFree ? 'Spoilers hidden' : 'Spoilers shown' }}</button><button title="Fullscreen" @click="fullscreen">Fullscreen</button></div>
     </header>
@@ -272,7 +279,7 @@ onBeforeUnmount(() => {
           <button :aria-pressed="paired" title="Play both halves from the opening at recorded move timings" @click="paired = !paired">Both halves {{ paired ? 'on' : 'off' }}</button>
         </div>
         <section v-if="playback" class="spotlight" :aria-busy="selecting">
-          <div class="game-caption"><RouterLink :to="tournamentPath(playback.game.tournament_id, { gameId: playback.game.id })">{{ playback.tournament }}</RouterLink><span>{{ timeControl(playback.time_control) }} · {{ playback.variant }} · #{{ playback.game.id }}</span><b :class="{ 'is-live': caughtUp && !paused }">{{ status }}</b></div>
+          <div class="game-caption"><a :href="gameLink(playback.game.tournament_id, playback.game.id)">{{ playback.tournament }}</a><span>{{ timeControl(playback.time_control) }} · {{ playback.variant }} · #{{ playback.game.id }}</span><b :class="{ 'is-live': caughtUp && !paused }">{{ status }}</b></div>
           <div class="focus-layout">
             <div class="focus-board">
               <div class="board-with-eval">
@@ -309,9 +316,9 @@ onBeforeUnmount(() => {
       <aside class="tv-dashboard" aria-label="Engine performance">
         <section v-if="visibleMoves.length" class="stat-card"><header><h2>Evaluation</h2><span>White perspective</span></header><svg viewBox="0 0 260 80" class="eval-graph" role="img" aria-label="Evaluation over watched moves"><path d="M0,40H260" class="graph-zero" /><path :d="graph" class="graph-line" /></svg></section>
         <section class="stat-card score-card"><header><h2>Current tournaments</h2><span>{{ channel.tournaments.length }}</span></header><div class="score-number">{{ score }}<small v-if="played">%</small></div><div class="score-label">Score · {{ played.toLocaleString() }} games</div><div class="wdl-bar"><span :style="{ flex: totals.win }" /><span :style="{ flex: totals.draw }" /><span :style="{ flex: totals.loss }" /></div><div class="wdl"><div><b>{{ totals.win }}</b><span>Wins</span></div><div><b>{{ totals.draw }}</b><span>Draws</span></div><div><b>{{ totals.loss }}</b><span>Losses</span></div></div></section>
-        <section class="stat-card"><header><h2>By colour</h2></header><div v-for="side in (['white', 'black'] as const)" :key="side" class="colour-stat"><span class="piece-dot" :class="side" /><b>{{ side === 'white' ? 'White' : 'Black' }}</b><span>{{ channel.scores.filter(row => row.side === side && row.result === 'win').reduce((sum, row) => sum + row.count, 0) }} / {{ channel.scores.filter(row => row.side === side && row.result === 'draw').reduce((sum, row) => sum + row.count, 0) }} / {{ channel.scores.filter(row => row.side === side && row.result === 'loss').reduce((sum, row) => sum + row.count, 0) }}</span></div></section>
+        <section v-if="source !== 'production'" class="stat-card"><header><h2>By colour</h2></header><div v-for="side in (['white', 'black'] as const)" :key="side" class="colour-stat"><span class="piece-dot" :class="side" /><b>{{ side === 'white' ? 'White' : 'Black' }}</b><span>{{ channel.scores.filter(row => row.side === side && row.result === 'win').reduce((sum, row) => sum + row.count, 0) }} / {{ channel.scores.filter(row => row.side === side && row.result === 'draw').reduce((sum, row) => sum + row.count, 0) }} / {{ channel.scores.filter(row => row.side === side && row.result === 'loss').reduce((sum, row) => sum + row.count, 0) }}</span></div></section>
         <section class="stat-card"><header><h2>Opponents</h2><span>W / D / L</span></header><div v-for="row in matchups" :key="row.name" class="matchup"><span>{{ row.name }}</span><b>{{ row.win }} / {{ row.draw }} / {{ row.loss }}</b></div><p v-if="!matchups.length">No results yet</p></section>
-        <section class="stat-card"><header><h2>On air</h2></header><RouterLink v-for="item in channel.tournaments" :key="item.id" class="on-air" :to="tournamentPath(item.id)"><strong>{{ item.name }}</strong><span>{{ timeControl(item.time_control) }} · {{ channel.games.filter(game => Number(game.tournament_id) === item.id).length }} live</span></RouterLink></section>
+        <section class="stat-card"><header><h2>On air</h2></header><a v-for="item in channel.tournaments" :key="item.id" class="on-air" :href="gameLink(item.id)"><strong>{{ item.name }}</strong><span>{{ timeControl(item.time_control) }} · {{ channel.games.filter(game => Number(game.tournament_id) === item.id).length }} live</span></a></section>
         <section v-if="!spoilerFree && channel.recent.length" class="stat-card"><header><h2>Latest results</h2></header><button v-for="game in channel.recent" :key="game.id" class="recent-result" @click="choose(game.id)"><span>{{ opponentName(game) }}</span><b>{{ game.result }}</b></button></section>
       </aside>
     </div>
@@ -327,6 +334,7 @@ onBeforeUnmount(() => {
 .tv-title > a { border: 1px solid var(--color-border); padding: 5px 8px; border-radius: 5px; font-weight: 800; text-decoration: none; }
 .live-indicator { color: var(--color-success); font-size: 12px; font-weight: 600; }
 .live-indicator::before, .channel-count i { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 6px; }
+.source-badge { font-size: 10px; padding: 4px 7px; border: 1px solid var(--color-border); border-radius: 4px; color: var(--color-text-muted); }
 .offline { color: var(--color-warning); }
 button, select, input[type=search] { border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-text); border-radius: 6px; padding: 8px 10px; font: inherit; font-size: 12px; }
 button { cursor: pointer; }

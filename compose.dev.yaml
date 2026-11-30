@@ -28,6 +28,7 @@ services:
     secrets: !reset []
     environment:
       COPE_EXECUTION_AUTHORITY_DIR: /run/cope-execution-authority
+      COPE_TV_SOURCE: production
     volumes:
       - *dev-admin-token
       - *dev-event-token

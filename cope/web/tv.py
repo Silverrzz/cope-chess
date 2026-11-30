@@ -1,4 +1,5 @@
 from collections import defaultdict
+import os
 
 from fastapi import Depends, HTTPException, Request
 
@@ -8,6 +9,9 @@ from cope.web.public_urls import public_url_catalog
 
 
 def register_tv_routes(app, web):
+    from cope.web import tv_source
+
+    production = os.environ.get("COPE_TV_SOURCE") == "production"
     def catalog(connection):
         urls = public_url_catalog(connection)
         versions = {
@@ -43,6 +47,8 @@ def register_tv_routes(app, web):
 
     @app.get("/api/tv")
     def directory(connection=Depends(web._database)):
+        if production:
+            return _json(tv_source.directory())
         versions, families = catalog(connection)
         counts = defaultdict(int)
         for game in active(connection, versions):
@@ -56,6 +62,8 @@ def register_tv_routes(app, web):
 
     @app.get("/api/tv/{slug}")
     def channel(slug: str, request: Request, tournament_id: int | None = None, connection=Depends(web._database)):
+        if production:
+            return _json(tv_source.channel(slug, tournament_id))
         versions, ids = family(connection, slug)
         names = web._engine_names(connection)
         games = [game for game in active(connection, versions)
@@ -112,7 +120,9 @@ def register_tv_routes(app, web):
                       "recent": sorted(recent, key=lambda game: game["id"], reverse=True)[:12]})
 
     @app.get("/api/tv/{slug}/games/{game_id}")
-    def playback(slug: str, game_id: int, connection=Depends(web._database)):
+    def playback(slug: str, game_id: int, tournament_id: int | None = None, connection=Depends(web._database)):
+        if production:
+            return _json(tv_source.playback(slug, game_id, tournament_id))
         versions, ids = family(connection, slug)
         game = get_game(connection, game_id)
         if game is None or not ({game.white_engine_id, game.black_engine_id} & ids):

@@ -14,7 +14,6 @@ const compactGameLayout = computed(() => route.name === "tournament" || route.na
 const repositoryUrl = computed(() => session.session?.repository_url ?? "");
 
 const navItems = [
-  { label: "TV", to: "/tv" },
   { label: "Ratings", to: "/ratings" },
   { label: "Events", to: "/events" },
   { label: "Tournaments", to: "/tournaments" },

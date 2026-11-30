@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { enginePath, ratingPath } from '@/router/publicUrls'
+import { enginePath, engineFamilyPath, ratingPath } from '@/router/publicUrls'
 import { engineVersionLabel } from '@/components/public/format'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -95,6 +95,7 @@ const chartWidth = ref(760)
 let chartObserver: ResizeObserver | null = null
 
 const engineId = computed(() => String(route.meta.publicResourceId ?? route.params.id ?? ''))
+const tvPath = computed(() => data.value ? engineFamilyPath(data.value.family.id, engineId.value).replace(/^\/engines\//, '/tv/').split('/versions/')[0]! : '/tv')
 const scorePercent = computed(() => {
   if (!data.value?.record.games) return 0
   return Math.round(((data.value.record.wins + data.value.record.draws * 0.5) / data.value.record.games) * 100)
@@ -401,6 +402,7 @@ async function load(): Promise<void> {
             <span v-if="!data.family?.active || !data.engine.active" class="engine-availability">Unavailable</span>
           </div>
         </div>
+        <BaseButton :to="tvPath">Watch TV</BaseButton>
         <div v-if="versionOptions.length" class="version-picker">
           <span>Engine version</span>
           <OptionPicker :model-value="engineId" :options="versionOptions" label="Engine version" icon="tag" :searchable="data.versions.length > 7" @update:model-value="selectVersion" />
