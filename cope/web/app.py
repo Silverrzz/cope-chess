@@ -147,6 +147,7 @@ TOURNAMENT_ACTIONS: dict[str, dict[str, str]] = {
 }
 CONNECTED_WORKER_STATUSES = {"connected", "downloading", "ready", "busy"}
 WORKER_RECENT_SECONDS = 60
+GAME_STREAM_EVENT_TYPES = frozenset({"game.move", "engine.info", "clock.sync"})
 
 
 class StreamBacklogExceeded(RuntimeError):
@@ -160,11 +161,13 @@ class StreamSubscription:
         *,
         max_queue: int,
         excluded_types: frozenset[str] = frozenset(),
+        game_id: int | None = None,
     ) -> None:
         self.topics = topics
         self.queue: asyncio.Queue[StreamEnvelope | None] = asyncio.Queue(maxsize=max_queue)
         self.closed = False
         self.excluded_types = excluded_types
+        self.game_id = game_id
         self.viewer_id = ""
         self.viewer_name = ""
         self.viewer_previous_name = ""
@@ -219,6 +222,7 @@ class StreamHub:
         spectator: bool = True,
         excluded_types: frozenset[str] | None = None,
         viewer_id: str = "",
+        game_id: int | None = None,
     ) -> StreamSubscription:
         with self._lock:
             count = sum(len(items) for items in self._subscribers.values())
@@ -228,6 +232,7 @@ class StreamHub:
                 tuple(topics),
                 max_queue=self._max_queue,
                 excluded_types=excluded_types or frozenset(),
+                game_id=game_id,
             )
             subscription.viewer_id = viewer_id[:64]
             for topic in topics:
@@ -251,6 +256,13 @@ class StreamHub:
     def tournament_spectator_count(self, tournament_id: int) -> int:
         with self._lock:
             return len(self._tournament_spectators(tournament_id))
+
+    def has_tournament_subscribers(self, tournament_id: int) -> bool:
+        with self._lock:
+            return bool(self._subscribers.get(f"tournament.{tournament_id}")) or any(
+                self._subscribers.get(f"event.{event_id}")
+                for event_id in self._tournament_events.get(tournament_id, ())
+            )
 
     def _tournament_spectators(self, tournament_id: int) -> set[StreamSubscription]:
         subscriptions = self._spectator_subscribers(f"tournament.{tournament_id}")
@@ -417,11 +429,19 @@ class StreamHub:
             loop = self._loop
         if loop is None:
             return event
+        game_event = event_type in GAME_STREAM_EVENT_TYPES
+        game_id = _event_game_id(event) if game_event else None
+        subscribers = tuple(
+            subscription for subscription in subscribers
+            if event_type not in subscription.excluded_types
+            and (not game_event or subscription.game_id is None or subscription.game_id == game_id)
+        )
         if ephemeral:
-            loop.call_soon_threadsafe(_enqueue_ephemeral_subscribers, subscribers, event)
+            if subscribers:
+                loop.call_soon_threadsafe(_enqueue_ephemeral_subscribers, subscribers, event)
             return event
-        for subscription in subscribers:
-            loop.call_soon_threadsafe(subscription.enqueue, event)
+        if subscribers:
+            loop.call_soon_threadsafe(_enqueue_subscribers, subscribers, event)
         for event_id in linked_event_ids:
             self.publish(
                 f"event.{event_id}",
@@ -602,6 +622,11 @@ def _enqueue_internal_event(
     queue.put_nowait(event)
 
 
+def _enqueue_subscribers(subscribers: tuple[StreamSubscription, ...], event: StreamEnvelope) -> None:
+    for subscription in subscribers:
+        subscription.enqueue(event)
+
+
 def _enqueue_ephemeral_subscribers(
     subscriptions: tuple[StreamSubscription, ...],
     event: StreamEnvelope,
@@ -655,6 +680,7 @@ def create_app(
     app.state.platform_privacy_cache = None
     app.state.worker_snapshot_task = None
     app.state.tournament_snapshot_tasks = {}
+    app.state.pending_tournament_snapshots = set()
     app.state.tournament_estimate_cache = TournamentEstimateCache()
     app.add_middleware(GZipMiddleware, minimum_size=1_000)
     frontend_assets = FRONTEND_DIST_DIR / "assets"
@@ -939,6 +965,7 @@ def create_app(
                 spectator=counts_as_spectator,
                 excluded_types=frozenset({"engine.info"}) if cross_table else None,
                 viewer_id=request.query_params.get("viewer_id", ""),
+                game_id=selected_game_id,
             )
             if counts_as_spectator:
                 hub.publish_tournament_spectators(tournament_id)
@@ -963,12 +990,6 @@ def create_app(
                         continue
                     if event is None:
                         break
-                    if (
-                        selected_game_id is not None
-                        and event.type in {"game.move", "engine.info", "clock.sync"}
-                        and _event_game_id(event) != selected_game_id
-                    ):
-                        continue
                     yield sse_stream_event(event)
             finally:
                 hub.unsubscribe(subscription)
@@ -1725,72 +1746,68 @@ async def _publish_worker_snapshot(app: FastAPI, *, source: str) -> None:
 
 def _schedule_tournament_snapshot(app: FastAPI, tournament_id: int) -> None:
     tasks: dict[int, asyncio.Task] = app.state.tournament_snapshot_tasks
-    task = tasks.get(tournament_id)
-    if task is None or task.done():
+    app.state.pending_tournament_snapshots.add(tournament_id)
+    if tournament_id not in tasks:
         tasks[tournament_id] = asyncio.create_task(
             _publish_tournament_snapshot(app, tournament_id)
         )
 
 
 async def _publish_tournament_snapshot(app: FastAPI, tournament_id: int) -> None:
-    await asyncio.sleep(0.5)
-    payload = await asyncio.to_thread(
-        _tournament_snapshot_for_broadcast,
-        app,
-        tournament_id,
-    )
     hub: StreamHub = app.state.stream_hub
+    pending: set[int] = app.state.pending_tournament_snapshots
     topic = f"tournament.{tournament_id}"
-    if payload is None:
-        # A large snapshot is expensive to serialize once per subscriber and can
-        # starve unrelated requests. Send a tiny invalidation event; clients
-        # already coalesce these and refresh through the normal HTTP endpoint.
-        hub.publish(
-            topic,
-            "tournament.changed",
-            {"tournament_id": tournament_id},
-            source="web",
-        )
-        return
-    hub.publish(topic, "tournament.snapshot", payload, source="web")
+    try:
+        while tournament_id in pending:
+            await asyncio.sleep(0.5)
+            pending.discard(tournament_id)
+            subscribed = hub.has_tournament_subscribers(tournament_id)
+            payload = await asyncio.to_thread(
+                _tournament_snapshot_for_broadcast, app, tournament_id, subscribed
+            )
+            if not subscribed:
+                continue
+            if payload is None:
+                hub.publish(topic, "tournament.changed", {"tournament_id": tournament_id}, source="web")
+            else:
+                hub.publish(topic, "tournament.snapshot", payload, source="web")
+    finally:
+        app.state.tournament_snapshot_tasks.pop(tournament_id, None)
 
 
 def _tournament_snapshot_for_broadcast(
     app: FastAPI,
     tournament_id: int,
+    subscribed: bool,
 ) -> dict[str, Any] | None:
-    connection = connect_database(app.state.db_path)
-    try:
-        row = connection.execute(
-            "SELECT COUNT(*) AS count FROM games WHERE tournament_id = ? AND record_eligible = 1",
-            (tournament_id,),
-        ).fetchone()
-        if row is not None and int(row["count"]) > MAX_BROADCAST_SNAPSHOT_GAMES:
-            return None
-    finally:
-        connection.close()
-    return _tournament_snapshot(app, tournament_id)
-
-
-def _tournament_snapshot(app: FastAPI, tournament_id: int) -> dict[str, Any]:
     hub: StreamHub = app.state.stream_hub
     connection = connect_database(app.state.db_path)
     try:
+        if not subscribed:
+            rows = connection.execute(
+                "SELECT id FROM games WHERE tournament_id = ? AND record_eligible = 1 AND status IN ('live', 'assigned')",
+                (tournament_id,),
+            )
+            hub.prune_tournament_live(tournament_id, {int(row["id"]) for row in rows})
+            return None
         tournament = get_tournament(connection, tournament_id)
-        if tournament is None:
+        if tournament is None or tournament.status == "draft":
             return {"error": "tournament not found"}
-        payload = _tournament_live_payload(
-            connection,
-            tournament,
-            hub.tournament_live(tournament_id),
-        )
+        if _is_event_tournament(connection, tournament_id):
+            row = connection.execute(
+                "SELECT COUNT(*) AS count FROM games WHERE tournament_id = ? AND record_eligible = 1",
+                (tournament_id,),
+            ).fetchone()
+            if row is not None and int(row["count"]) > MAX_BROADCAST_SNAPSHOT_GAMES:
+                return None
+            payload = _tournament_live_payload(connection, tournament, hub.tournament_live(tournament_id))
+        else:
+            engines = _engine_names(connection)
+            active_games = list_active_games(connection, tournament_id=tournament_id)
+            payload = _tournament_shared_state(connection, tournament, engines, active_games)
         hub.prune_tournament_live(
             tournament_id,
-            {
-                game["id"]
-                for game in payload["active_games"]
-                if game["status"] in {"assigned", "live"}
-            },
+            {game["id"] for game in payload["active_games"]},
         )
         return payload
     finally:
@@ -3338,12 +3355,8 @@ def _tournament_live_payload(
         clocks = _merge_clock_data(clocks, game_live.get("clocks"))
         if isinstance(game_live.get("clock_state"), dict):
             clock_state = dict(game_live["clock_state"])
-    payload = {
-        "tournament": {
-            "id": tournament.id,
-            "status": tournament.status,
-            "current_round": tournament.current_round,
-        },
+    return {
+        **_tournament_shared_state(connection, tournament, engines, active_games),
         "game": _game_payload(viewer_game, engines, live=True) if viewer_game else None,
         "opening": opening or {"name": "Start position", "fen": "startpos"},
         "moves": _move_payloads(viewer_moves, opening, variant=tournament.config.variant),
@@ -3351,10 +3364,24 @@ def _tournament_live_payload(
         "clocks": clocks,
         "clock_state": clock_state,
         "engine_infos": _live_engine_info_payloads(live),
+    }
+
+
+def _tournament_shared_state(
+    connection: sqlite3.Connection,
+    tournament: TournamentRecord,
+    engines: dict[int, str],
+    active_games: tuple[GameRecord, ...],
+) -> dict[str, Any]:
+    return {
+        "tournament": {
+            "id": tournament.id,
+            "status": tournament.status,
+            "current_round": tournament.current_round,
+        },
         "standings": _standings(connection, tournament, engines),
         "active_games": [_game_payload(game, engines, live=True) for game in active_games],
     }
-    return payload
 
 
 def _cross_table_games_payload(

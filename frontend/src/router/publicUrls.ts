@@ -47,19 +47,21 @@ export async function resolvePublicUrl(to: RouteLocationNormalized) {
     : to.name === 'ratings' ? 'ratings' : undefined
   const id = first(to.params.id) || (section === 'ratings' ? first(to.query.rating_list_id) : '')
   const normalized = to.path.replace(/\/+$/, '') || '/'
-  const lookup = section === 'tournaments' ? `/tournaments/${id}` : normalized
-  const find = () => /^\d+$/.test(id)
-    ? catalog.value?.[section === 'engines' ? 'versions' : section!][String(Number(id))]
-    : catalog.value?.paths[lookup]?.path
-  try {
-    if (!catalog.value || (section && id && !find())) await loadCatalog()
-  } catch {
-    return
-  }
   if (!section || !id) {
+    if (!catalog.value) void loadCatalog().catch(() => undefined)
     if (['/ratings', '/engines', '/tournaments'].includes(normalized) && normalized !== to.path) {
       return { path: normalized, query: to.query, hash: to.hash, replace: true }
     }
+    return
+  }
+
+  const lookup = section === 'tournaments' ? `/tournaments/${id}` : normalized
+  const find = () => /^\d+$/.test(id)
+    ? catalog.value?.[section === 'engines' ? 'versions' : section][String(Number(id))]
+    : catalog.value?.paths[lookup]?.path
+  try {
+    if (!catalog.value || !find()) await loadCatalog()
+  } catch {
     return
   }
   const canonical = find()

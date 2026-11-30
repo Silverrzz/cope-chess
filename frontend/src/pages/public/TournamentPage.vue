@@ -598,7 +598,6 @@ function connectStream(): void {
   eventSource.addEventListener('chat.settings', handleChatSettings)
   eventSource.addEventListener('spectators.changed', handleSpectatorsChanged)
   eventSource.addEventListener('tournament.changed', scheduleSnapshotRefresh)
-  eventSource.addEventListener('tournament.live', scheduleSnapshotRefresh)
 }
 
 function closeStream(): void {
@@ -667,7 +666,8 @@ function applyCrossTableMove(payload: GameMoveEvent): void {
   if (!data.value || payload.game_id === undefined) return
   const games = data.value.cross_table_games || []
   const index = crossTableGameIndex.get(String(payload.game_id))
-  if (index === undefined || !payload.move || payload.move.ply !== payload.ply) {
+  if (index === undefined) return
+  if (!payload.move || payload.move.ply !== payload.ply) {
     scheduleSnapshotRefresh()
     return
   }
@@ -769,9 +769,11 @@ function handleSpectatorsChanged(event: Event): void {
 
 function applySnapshot(snapshot: LiveSnapshot): void {
   if (!data.value) return
-  if (requestedSchedulePage.value && (
-    snapshot.tournament?.status !== undefined && snapshot.tournament.status !== data.value.tournament.status
-    || snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.active_games, true)
+  const status = snapshot.tournament?.status
+  const statusChanged = status !== undefined && status !== data.value.tournament.status
+  const completed = statusChanged && (status === 'finished' || status === 'aborted')
+  if (completed || requestedSchedulePage.value && (
+    statusChanged || snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.active_games, true)
     || snapshot.standings?.some((row, index) => row.played !== data.value?.standings?.[index]?.played
       || row.los_against_next !== data.value?.standings?.[index]?.los_against_next
       || !sameId(row.engine_id, data.value?.standings?.[index]?.engine_id))
@@ -786,13 +788,25 @@ function applySnapshot(snapshot: LiveSnapshot): void {
     if (snapshot.cross_table_games) {
       data.value.cross_table_games = snapshot.cross_table_games
       indexCrossTableGames(snapshot.cross_table_games)
-    } else if (snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.cross_table_games || [])) {
-      scheduleSnapshotRefresh()
+    } else if (snapshot.active_games) {
+      const activeGames = new Map(snapshot.active_games.map((game) => [String(game.id), game]))
+      const boards = data.value.cross_table_games || []
+      const retained = boards.filter((board) => activeGames.has(String(board.id)))
+      for (const board of retained) {
+        board.status = activeGames.get(String(board.id))!.status
+      }
+      if (retained.length !== boards.length) {
+        data.value.cross_table_games = retained
+        indexCrossTableGames(retained)
+      }
+      if (retained.length !== activeGames.size) scheduleSnapshotRefresh()
     }
     if (snapshot.standings) data.value.standings = snapshot.standings
     return
   }
   const displayedGame = data.value.viewer_game
+  const activeGamesAvailable = !routeGameId.value && !isActiveGame(displayedGame)
+    && !data.value.active_games.length && Boolean(snapshot.active_games?.length)
   const selectedGameLeftActiveSet = Boolean(
     displayedGame
     && isActiveGame(displayedGame)
@@ -807,7 +821,8 @@ function applySnapshot(snapshot: LiveSnapshot): void {
   }
 
   const displayedGameUpdate = displayedGame
-    ? data.value.games.find((game) => sameId(game.id, displayedGame.id))
+    ? snapshot.active_games?.find((game) => sameId(game.id, displayedGame.id))
+      || data.value.games.find((game) => sameId(game.id, displayedGame.id))
     : undefined
   if (snapshot.game && sameId(snapshot.game.id, selectedGameId.value)) {
     data.value.viewer_game = { ...(data.value.viewer_game || {}), ...snapshot.game } as GameRecord
@@ -831,10 +846,8 @@ function applySnapshot(snapshot: LiveSnapshot): void {
   }
   if (snapshot.standings) data.value.standings = snapshot.standings
 
-  if (selectedGameLeftActiveSet) {
-    releaseManualFollowPause(displayedGame?.id)
-    scheduleSnapshotRefresh()
-  }
+  if (selectedGameLeftActiveSet) releaseManualFollowPause(displayedGame?.id)
+  if (selectedGameLeftActiveSet || activeGamesAvailable) scheduleSnapshotRefresh()
   reconcileFollowedGame()
 }
 
