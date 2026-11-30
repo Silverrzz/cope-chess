@@ -34,6 +34,12 @@ const router = createRouter({
           meta: { title: "Home" },
         },
         {
+          path: "tv/:slug?",
+          name: "tv",
+          component: () => import("@/pages/public/TvPage.vue"),
+          meta: { title: "TV" },
+        },
+        {
           path: "events",
           name: "events",
           component: () => import("@/pages/public/EventsPage.vue"),

@@ -10,10 +10,11 @@ import { useSessionStore } from "@/stores/session";
 const route = useRoute();
 const session = useSessionStore();
 const menuOpen = ref(false);
-const compactGameLayout = computed(() => route.name === "tournament" || route.name === "event-arena");
+const compactGameLayout = computed(() => route.name === "tournament" || route.name === "event-arena" || route.name === "tv");
 const repositoryUrl = computed(() => session.session?.repository_url ?? "");
 
 const navItems = [
+  { label: "TV", to: "/tv" },
   { label: "Ratings", to: "/ratings" },
   { label: "Events", to: "/events" },
   { label: "Tournaments", to: "/tournaments" },

@@ -1551,6 +1551,9 @@ def register_api_routes(app: FastAPI) -> None:
             }
         )
 
+    from cope.web.tv import register_tv_routes
+
+    register_tv_routes(app, web_app)
     register_event_routes(app)
 
 
