@@ -15,6 +15,7 @@ interface LiveParticipantSummary {
 
 interface LiveTournamentRoster {
   editable: boolean
+  removable?: boolean
   reason: string
   available_engines: Engine[]
   participants: LiveParticipantSummary[]
@@ -59,6 +60,9 @@ const visibleParticipants = computed(() => {
   ))
 })
 const scheduledGameEstimate = computed(() => {
+  if (props.config.format === 'round_robin' && 'games_per_engine' in props.config.format_options && props.config.format_options.games_per_engine) {
+    return props.config.format_options.games_per_engine
+  }
   if (props.config.format === 'round_robin' && 'cycles' in props.config.format_options) {
     return props.config.participants.length * props.config.format_options.cycles * 2
   }
@@ -161,13 +165,13 @@ function scheduleSelected(): void {
       <span v-if="rosterQuery">{{ visibleParticipants.length }} of {{ roster.participants.length }}</span>
     </div>
 
-    <div class="participant-roster" :class="{ 'participant-roster--readonly': !roster.editable }" role="table" aria-label="Live tournament participants">
+    <div class="participant-roster" :class="{ 'participant-roster--readonly': !roster.editable || roster.removable === false }" role="table" aria-label="Live tournament participants">
       <div class="participant-roster__head" role="row">
         <span role="columnheader">Engine</span>
         <span role="columnheader">Finished</span>
         <span role="columnheader">Queued</span>
         <span role="columnheader">Active</span>
-        <span v-if="roster.editable" role="columnheader">Actions</span>
+        <span v-if="roster.editable && roster.removable !== false" role="columnheader">Actions</span>
       </div>
       <div class="participant-roster__body" role="rowgroup">
         <div v-for="participant in visibleParticipants" :key="participant.engine_id" class="roster-row" :class="{ 'roster-row--hero': participant.engine_id === roster.hero_engine_id }" role="row">
@@ -181,7 +185,7 @@ function scheduleSelected(): void {
           <span class="roster-row__stat" data-label="Finished" role="cell">{{ participant.finished }}</span>
           <span class="roster-row__stat" data-label="Queued" role="cell">{{ participant.pending }}</span>
           <span class="roster-row__stat" data-label="Active" :class="{ active: participant.assigned + participant.live > 0 }" role="cell">{{ participant.assigned + participant.live }}</span>
-          <div v-if="roster.editable" class="roster-row__action" role="cell">
+          <div v-if="roster.editable && roster.removable !== false" class="roster-row__action" role="cell">
             <button class="button button--ghost button--small roster-row__remove" type="button" :disabled="!!pending || config.participants.length <= 2" :aria-label="`Remove ${engineLabel(participant.engine_id)}`" :title="config.participants.length <= 2 ? 'A tournament must keep at least two participants.' : `Remove ${engineLabel(participant.engine_id)}`" @click="emit('remove', participant)">
               <AppIcon name="trash" :size="14" /><span>Remove</span>
             </button>

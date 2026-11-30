@@ -584,7 +584,9 @@ def _validate_games(connection, tournament, games: tuple, *, monthly_refresh: bo
         pair_counts = Counter((game.white_engine_id, game.black_engine_id) for game in games)
         options = tournament.config.format_options
         if isinstance(options, RoundRobinFormatOptions) and options.games_per_engine is not None:
-            expected = round_robin_pair_counts(tournament.config.participants, options.games_per_engine)
+            expected = round_robin_pair_counts(
+                tournament.config.participants, options.games_per_engine, options.initial_participants,
+            )
             if len(pair_counts) != 2 * len(expected) or any(
                 pair_counts[white, black] != count or pair_counts[black, white] != count
                 for (white, black), count in expected.items()

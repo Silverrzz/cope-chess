@@ -5047,9 +5047,6 @@ def _live_tournament_roster_payload(
         reason = "Live roster changes are available while the tournament is running or paused."
     elif not supported:
         reason = "Swiss pairings and knockout brackets are fixed after the tournament starts."
-    elif getattr(tournament.config.format_options, "games_per_engine", None) is not None:
-        editable = False
-        reason = "This tournament uses a fixed roster."
     else:
         reason = ""
     participant_ids = set(tournament.config.participants)
@@ -5105,6 +5102,7 @@ def _live_tournament_roster_payload(
     format_options = tournament.config.format_options.model_dump(mode="json")
     return {
         "editable": editable,
+        "removable": editable and getattr(tournament.config.format_options, "games_per_engine", None) is None,
         "reason": reason,
         "available_engines": available_engines,
         "participants": [
