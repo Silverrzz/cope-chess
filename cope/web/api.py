@@ -216,6 +216,7 @@ from cope.ratings import (
 )
 from cope.runner.scheduler import (
     add_running_tournament_participant,
+    extend_round_robin_schedule,
     materialize_tournament_schedule,
     remove_running_tournament_participant,
     start_tournament,
@@ -2749,6 +2750,7 @@ def register_api_routes(app: FastAPI) -> None:
             )
         try:
             name_changed = payload.name != tournament.name
+            scheduled_games = 0
             if tournament.status in {"running", "paused"}:
                 unchanged_config = payload.config.model_dump(
                     mode="json",
@@ -2759,10 +2761,8 @@ def register_api_routes(app: FastAPI) -> None:
                     exclude={"concurrency", "exclude_from_all_workers"},
                 )
                 if unchanged_config != current_config:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Only the name, game concurrency and worker exclusion can be changed while a tournament is running or paused.",
-                    )
+                    _ensure_tournament_games_mutable(connection, tournament_id)
+                    scheduled_games = extend_round_robin_schedule(connection, tournament_id, payload.config)
                 update_tournament_name(connection, tournament_id, payload.name)
                 set_tournament_concurrency(
                     connection,
@@ -2812,7 +2812,9 @@ def register_api_routes(app: FastAPI) -> None:
                 message = "Tournament concurrency updated."
         else:
             message = "Tournament updated."
-        return _json({"id": tournament_id, "message": message})
+        if scheduled_games:
+            message = f"Tournament updated and {scheduled_games} additional games scheduled."
+        return _json({"id": tournament_id, "message": message, "scheduled_games": scheduled_games})
 
     @app.put("/api/admin/tournaments/{tournament_id}/name")
     def admin_tournament_name(
