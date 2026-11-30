@@ -11,8 +11,9 @@ interface EngineOption {
 const props = defineProps<{
   modelValue: string
   engines: EngineOption[]
-  state: string
-  stateLabel: string
+  mode?: 'follow' | 'filter'
+  state?: string
+  stateLabel?: string
   compactTrigger?: boolean
 }>()
 
@@ -39,9 +40,15 @@ const filteredEngines = computed(() => {
     ? props.engines.filter((engine) => engine.name.toLocaleLowerCase().includes(needle))
     : props.engines
 })
-const triggerLabel = computed(() => selectedEngine.value
-  ? `Following ${selectedEngine.value.name}. Change followed engine`
-  : 'Choose an engine to follow')
+const filtering = computed(() => props.mode === 'filter')
+const pickerLabel = computed(() => filtering.value ? 'Filter by engine' : 'Follow engine')
+const clearLabel = computed(() => filtering.value ? 'All engines' : 'Don’t follow')
+const clearIcon = computed(() => filtering.value ? 'filter' : 'eye-off')
+const triggerLabel = computed(() => {
+  const engine = selectedEngine.value?.name
+  if (filtering.value) return engine ? `Showing games with ${engine}. Change engine filter` : 'Filter games by engine'
+  return engine ? `Following ${engine}. Change followed engine` : 'Choose an engine to follow'
+})
 
 async function show(): Promise<void> {
   open.value = true
@@ -204,7 +211,7 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" class="follow-engine-picker" :class="{ 'follow-engine-picker--compact-trigger': compactTrigger }">
     <div class="follow-picker__heading">
-      <span>Follow engine</span>
+      <span>{{ pickerLabel }}</span>
       <span v-if="stateLabel" class="follow-picker__status">
         <span class="follow-picker__state" :data-state="state">{{ stateLabel }}</span>
         <button v-if="state === 'paused'" type="button" @click="resume">Resume</button>
@@ -215,17 +222,17 @@ onBeforeUnmount(() => {
       :class="{ 'follow-picker__trigger--open': open }"
       type="button"
       :aria-label="triggerLabel"
-      aria-haspopup="listbox"
+      aria-haspopup="dialog"
       :aria-expanded="open"
       :aria-controls="`${pickerId}-panel`"
       @click="open ? close() : show()"
       @keydown.down.prevent="show"
       @keydown.up.prevent="show"
     >
-      <span class="follow-picker__trigger-icon"><AppIcon :name="selectedEngine ? 'engine' : 'eye-off'" :size="16" /></span>
+      <span class="follow-picker__trigger-icon"><AppIcon :name="selectedEngine ? 'engine' : clearIcon" :size="16" /></span>
       <span class="follow-picker__selection">
-        <strong>{{ selectedEngine?.name || 'Don\'t follow' }}</strong>
-        <small v-if="!compactTrigger">{{ selectedEngine ? 'Switches to this engine’s active game' : 'Stay on the game you choose' }}</small>
+        <strong>{{ selectedEngine?.name || clearLabel }}</strong>
+        <small v-if="!compactTrigger && !filtering">{{ selectedEngine ? 'Switches to this engine’s active game' : 'Stay on the game you choose' }}</small>
       </span>
       <AppIcon class="follow-picker__chevron" name="chevron-down" :size="16" />
     </button>
@@ -244,13 +251,13 @@ onBeforeUnmount(() => {
           :style="compact ? undefined : position"
           role="dialog"
           :aria-modal="compact || undefined"
-          aria-label="Choose an engine to follow"
+          :aria-label="pickerLabel"
           @keydown="moveOptionFocus"
         >
           <header class="follow-picker__panel-heading">
             <span>
-              <strong>Follow an engine</strong>
-              <small>Jump to its game automatically</small>
+              <strong>{{ filtering ? pickerLabel : 'Follow an engine' }}</strong>
+              <small v-if="!filtering">Jump to its game automatically</small>
             </span>
             <button type="button" aria-label="Close engine picker" @click="close(true)"><AppIcon name="close" :size="18" /></button>
           </header>
@@ -267,8 +274,8 @@ onBeforeUnmount(() => {
               :aria-selected="!modelValue"
               @click="choose('')"
             >
-              <span class="follow-picker__option-icon"><AppIcon name="eye-off" :size="16" /></span>
-              <span><strong>Don’t follow</strong><small>Keep manual game selection</small></span>
+              <span class="follow-picker__option-icon"><AppIcon :name="clearIcon" :size="16" /></span>
+              <span><strong>{{ clearLabel }}</strong><small v-if="!filtering">Keep manual game selection</small></span>
               <AppIcon v-if="!modelValue" name="check" :size="17" />
             </button>
             <div v-if="filteredEngines.length" class="follow-picker__options">
@@ -283,7 +290,7 @@ onBeforeUnmount(() => {
                 @click="choose(engine.id)"
               >
                 <span class="follow-picker__option-icon"><AppIcon name="engine" :size="16" /></span>
-                <span><strong>{{ engine.name }}</strong><small>Follow active games</small></span>
+                <span><strong>{{ engine.name }}</strong><small v-if="!filtering">Follow active games</small></span>
                 <AppIcon v-if="engine.id === modelValue" name="check" :size="17" />
               </button>
             </div>

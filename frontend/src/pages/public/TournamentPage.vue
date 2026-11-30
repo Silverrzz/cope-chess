@@ -118,6 +118,7 @@ const currentPositionPly = ref(0)
 const kibitzerHistory = ref<Record<string, Record<number, KibitzerEvaluation>>>({})
 const streamState = ref<StreamState>('closed')
 const rememberedFollowedEngineId = ref(readFollowedEngineId())
+const multiViewEngineId = ref('')
 const initialRouteGameId = String(route.params.gameId || queryValue(route.query.game_id))
 const initialTournamentId = String(route.meta.publicResourceId ?? route.params.id ?? '')
 const initialManualPauseGameId = readManualFollowPauseGameId(initialTournamentId)
@@ -206,13 +207,18 @@ const viewerElos = computed(() => {
 })
 const isPreparing = computed(() => viewerGame.value?.status === 'pending' || viewerGame.value?.status === 'assigned')
 const viewerGames = computed(() => data.value?.active_games || [])
-const crossTableGames = computed(() => data.value?.cross_table_games || [])
 const participantEngines = computed(() => (data.value?.tournament.config?.participants || [])
   .map((engineId) => ({
     id: String(engineId),
     name: engineName(data.value?.engines, engineId),
   }))
   .sort((left, right) => left.name.localeCompare(right.name)))
+const multiViewEngine = computed(() => participantEngines.value.find((engine) => engine.id === multiViewEngineId.value))
+const crossTableGames = computed(() => {
+  const games = data.value?.cross_table_games ?? []
+  const engine = multiViewEngine.value
+  return engine ? games.filter((game) => gameIncludesEngine(game, engine.id)) : games
+})
 const followedEngineId = computed({
   get: () => participantEngines.value.some((engine) => engine.id === rememberedFollowedEngineId.value)
     ? rememberedFollowedEngineId.value
@@ -330,6 +336,7 @@ const activeSide = computed<'white' | 'black' | null>(() => {
 })
 
 watch(tournamentId, (id) => {
+  multiViewEngineId.value = ''
   const storedManualGameId = readManualFollowPauseGameId(id)
   manualFollowPauseGameId.value = routeGameId.value === storedManualGameId ? storedManualGameId : ''
   followManuallyPaused.value = Boolean(
@@ -1306,7 +1313,7 @@ function forgetManualFollowPauseGame(): void {
             </div>
           </div>
           <div
-            v-if="viewerMode === 'focus' && (viewerGames.length || participantEngines.length)"
+            v-if="(viewerMode === 'focus' && viewerGames.length) || participantEngines.length"
             class="tournament-heading__pickers"
           >
             <label v-if="viewerMode === 'focus' && viewerGames.length" class="game-picker">
@@ -1327,13 +1334,26 @@ function forgetManualFollowPauseGame(): void {
               :state-label="followStateLabel"
               @resume="resumeFollowing"
             />
+            <FollowEnginePicker
+              v-else-if="participantEngines.length"
+              v-model="multiViewEngineId"
+              :engines="participantEngines"
+              mode="filter"
+            />
           </div>
         </div>
       </header>
 
       <p v-if="loadError" class="inline-error" role="alert">{{ loadError }} <button type="button" @click="loadDetail(true)">Try again</button></p>
 
-      <TournamentCrossTable v-if="viewerMode === 'cross'" :variant="data.tournament.config?.variant" :games="crossTableGames" :engines="data.engines" :stream-state="streamState" />
+      <TournamentCrossTable
+        v-if="viewerMode === 'cross'"
+        :variant="data.tournament.config?.variant"
+        :games="crossTableGames"
+        :engines="data.engines"
+        :engine-filter="multiViewEngine?.name || ''"
+        :stream-state="streamState"
+      />
 
       <section v-else-if="viewerGame" ref="arenaElement" :class="{ 'arena--kibitzer': kibitzerEnabled && supportsKibitzer, 'arena--tak-reserves': isTak }" class="arena" :aria-label="`${engineName(data.engines, viewerGame.white_engine_id, viewerGame.white_name)} versus ${engineName(data.engines, viewerGame.black_engine_id, viewerGame.black_name)}`">
         <div class="engine-column">

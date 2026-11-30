@@ -11,6 +11,7 @@ const props = defineProps<{
   games: CrossTableGame[]
   variant?: Variant | undefined
   engines?: Record<string, string>
+  engineFilter?: string
   streamState: 'connecting' | 'live' | 'reconnecting' | 'closed'
 }>()
 
@@ -64,7 +65,7 @@ function boardLabel(game: CrossTableGame): string {
     <header class="cross-table__header">
       <div>
         <p>Multi-View</p>
-        <h2 id="cross-table-title">All active games</h2>
+        <h2 id="cross-table-title">{{ engineFilter ? `Games with ${engineFilter}` : 'All active games' }}</h2>
       </div>
       <div class="cross-table__status">
         <StreamIndicator :state="streamState" />
@@ -116,8 +117,8 @@ function boardLabel(game: CrossTableGame): string {
     </div>
 
     <div v-else class="cross-table__empty">
-      <strong>No active games</strong>
-      <span>Boards will appear here as games are assigned.</span>
+      <strong>{{ engineFilter ? `No active games for ${engineFilter}` : 'No active games' }}</strong>
+      <span v-if="!engineFilter">Boards will appear here as games are assigned.</span>
     </div>
   </section>
 </template>
@@ -157,6 +158,7 @@ function boardLabel(game: CrossTableGame): string {
 .cross-table__header h2 {
   margin-block: 0.15rem;
   font-size: 1.05rem;
+  overflow-wrap: anywhere;
 }
 
 .cross-table__header > div:first-child > span,
