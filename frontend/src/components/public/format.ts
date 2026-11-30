@@ -1,5 +1,5 @@
 import { localDateFormatter, timestampDate } from '@/utils/time'
-import type { GameRecord, HeadToHeadScore, Identifier, MoveRecord, TimeControl } from './types'
+import type { GameRecord, Identifier, MoveRecord, TimeControl } from './types'
 
 export function engineVersionLabel(version: string | null | undefined): string {
   const label = version?.trim() || ''
@@ -126,24 +126,11 @@ export function scorePercentLabel(value: number): string {
   return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })}%`
 }
 
-export function matchupLosLabel(matchup?: HeadToHeadScore): string {
-  if (!matchup?.played) return '—'
-  const { wins, losses } = matchup
-  if (wins === losses) return '50%'
-
-  const trials = wins + losses + 1
-  const cutoff = Math.min(wins, losses)
-  let weight = 1
-  let totalWeight = 0
-  let tailWeight = 0
-  for (let count = Math.floor(trials / 2); count >= 0 && weight > 0; count -= 1) {
-    totalWeight += weight * (count * 2 === trials ? 1 : 2)
-    if (count <= cutoff) tailWeight += weight
-    weight *= count / (trials - count + 1)
-  }
-  const lowerPercent = 100 * tailWeight / totalWeight
-  if (lowerPercent < 0.1) return wins > losses ? '>99.9%' : '<0.1%'
-  return scorePercentLabel(wins > losses ? 100 - lowerPercent : lowerPercent)
+export function losPercentLabel(value?: number | null): string {
+  if (value == null) return '—'
+  if (value < 0.1) return '<0.1%'
+  if (value > 99.9) return '>99.9%'
+  return scorePercentLabel(value)
 }
 
 export function timeControlLabel(control?: TimeControl): string {

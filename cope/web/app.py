@@ -114,6 +114,7 @@ from cope.events.registry import event_arena_is_public as _event_arena_is_public
 from cope.web.forms import form_value
 from cope.web.estimate_cache import TournamentEstimateCache
 from cope.web.public_urls import public_redirect, public_url_catalog
+from cope.web.tournament_los import tournament_los
 from cope.version import app_version
 from cope.tournament.estimates import TournamentEstimate, TournamentEstimator, completed_tournament_estimate
 
@@ -3793,10 +3794,12 @@ def _standings(
             int(row["black_engine_id"]),
             row["result"],
             int(row["games"]),
+            int(row["rated_games"]),
         )
         for row in connection.execute(
             """
-            SELECT white_engine_id, black_engine_id, result, COUNT(*) AS games
+            SELECT white_engine_id, black_engine_id, result, COUNT(*) AS games,
+                   COUNT(*) FILTER (WHERE status = 'finished' AND result IN ('1-0', '0-1', '1/2-1/2')) AS rated_games
             FROM tournament_games
             WHERE tournament_id = ? AND record_eligible = 1 AND result IS NOT NULL
             GROUP BY white_engine_id, black_engine_id, result
@@ -3810,7 +3813,7 @@ def _standings(
     draws: dict[int, int] = {engine_id: 0 for engine_id in tournament.config.participants}
     losses: dict[int, int] = {engine_id: 0 for engine_id in tournament.config.participants}
     head_to_head: dict[int, dict[int, dict[str, Any]]] = {}
-    for white_engine_id, black_engine_id, result, game_count in games:
+    for white_engine_id, black_engine_id, result, game_count, _rated_games in games:
         for engine_id in (white_engine_id, black_engine_id):
             points.setdefault(engine_id, 0.0)
             played.setdefault(engine_id, 0)
@@ -3857,7 +3860,7 @@ def _standings(
 
     buchholz = {engine_id: 0.0 for engine_id in points}
     if tournament.config.format == TournamentFormat.SWISS:
-        for white_engine_id, black_engine_id, _result, game_count in games:
+        for white_engine_id, black_engine_id, _result, game_count, _rated_games in games:
             buchholz[white_engine_id] += points[black_engine_id] * game_count
             buchholz[black_engine_id] += points[white_engine_id] * game_count
 
@@ -3916,6 +3919,11 @@ def _standings(
         )
     else:
         rows.sort(key=lambda row: (-row["score_percent"], -row["points"], row["name"]))
+    rated_games = tuple(sorted((white, black, result, count) for white, black, result, _, count in games if count))
+    comparisons = tuple((row["engine_id"], following["engine_id"]) for row, following in zip(rows, rows[1:]))
+    probabilities = tournament_los(rated_games, comparisons)
+    for row in rows:
+        row["los_against_next"] = probabilities.get(row["engine_id"])
     return rows
 
 

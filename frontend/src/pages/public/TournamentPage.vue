@@ -28,7 +28,7 @@ import {
   engineName,
   errorMessage,
   formatDate,
-  matchupLosLabel,
+  losPercentLabel,
   moveEvaluation,
   moveNps,
   resultLabel,
@@ -187,11 +187,10 @@ const standingRows = computed(() => {
           title: `Estimated from ${estimate.games} tournament games against rated opponents on ${estimate.rating_list}`,
         } : null
     const opponent = standings[index + 1]
-    const matchup = opponent && standing.head_to_head?.[String(opponent.engine_id)]
-    const losTitle = !opponent ? 'No engine below this row' : matchup?.played
-      ? `Estimated chance of being stronger than ${opponent.name}, based on head-to-head results (${matchup.wins} wins, ${matchup.draws} draws, ${matchup.losses} losses)`
-      : `No completed head-to-head games against ${opponent.name}`
-    return { standing, elo, los: matchupLosLabel(matchup), losTitle }
+    const losTitle = !opponent ? 'No engine below this row' : standing.los_against_next != null
+      ? `Estimated chance of being stronger than ${opponent.name}, based on the Elo fit across all completed tournament games`
+      : `The tournament results do not yet support an Elo comparison against ${opponent.name}`
+    return { standing, elo, los: losPercentLabel(standing.los_against_next), losTitle }
   })
 })
 const showElo = computed(() => Boolean(data.value?.tournament.config?.rated))
@@ -767,6 +766,7 @@ function applySnapshot(snapshot: LiveSnapshot): void {
     snapshot.tournament?.status !== undefined && snapshot.tournament.status !== data.value.tournament.status
     || snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.active_games, true)
     || snapshot.standings?.some((row, index) => row.played !== data.value?.standings?.[index]?.played
+      || row.los_against_next !== data.value?.standings?.[index]?.los_against_next
       || !sameId(row.engine_id, data.value?.standings?.[index]?.engine_id))
   )) scheduleSnapshotRefresh()
   loadError.value = ''

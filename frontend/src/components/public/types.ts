@@ -187,6 +187,7 @@ export interface StandingRecord {
   draws: number
   losses: number
   head_to_head?: Record<string, HeadToHeadScore>
+  los_against_next?: number | null
   buchholz?: number
   bye_points?: number
   stage?: number

@@ -4,7 +4,7 @@ import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 from math import log
-from typing import Iterable
+from typing import Callable, Iterable, NamedTuple
 
 from cope.rating_bounds import paired_error_margins
 from cope.core.models import RoundRobinFormatOptions, TournamentConfig, TournamentFormat
@@ -611,11 +611,33 @@ def _validate_games(connection, tournament, games: tuple, *, monthly_refresh: bo
             raise RatingCommitError(f"game {missing['id']} has no hardware clock calibration")
 
 
+class _CountedEloResult(NamedTuple):
+    white_engine_id: int
+    black_engine_id: int
+    result: str
+    count: int
+
+
+def fit_tournament_elo(results: tuple[tuple[int, int, str, int], ...]) -> dict[int, float]:
+    ratings, _ = _calculate_ratings_together(
+        tuple(_CountedEloResult(*result) for result in results),
+        anchor_engine_id=None,
+        anchor_elo=DEFAULT_ELO,
+        game_count=lambda game: game.count,
+    )
+    return ratings
+
+
+def _single_game_count(_game) -> int:
+    return 1
+
+
 def _calculate_ratings_together(
     games: tuple,
     *,
     anchor_engine_id: int | None,
     anchor_elo: float,
+    game_count: Callable[..., int] = _single_game_count,
 ) -> tuple[dict[int, float], dict[int, int]]:
     original_engine_ids = {
         engine_id
@@ -627,7 +649,7 @@ def _calculate_ratings_together(
     if anchor_engine_id is not None and anchor_engine_id not in original_engine_ids:
         raise RatingCommitError("the Elo anchor must be a participant in the rated games")
 
-    games = _calculable_games(games)
+    games = _calculable_games(games, game_count)
     engine_ids = sorted(
         {
             engine_id
@@ -647,16 +669,17 @@ def _calculate_ratings_together(
         white_index = engine_indices[game.white_engine_id]
         black_index = engine_indices[game.black_engine_id]
         white_score = _white_score(game.result)
-        scores[white_index] += white_score
-        scores[black_index] += 1.0 - white_score
-        game_counts[white_index] += 1
-        game_counts[black_index] += 1
+        count = game_count(game)
+        scores[white_index] += white_score * count
+        scores[black_index] += (1.0 - white_score) * count
+        game_counts[white_index] += count
+        game_counts[black_index] += count
         pair = (
             (white_index, black_index)
             if white_index < black_index
             else (black_index, white_index)
         )
-        pair_counts[pair] = pair_counts.get(pair, 0) + 1
+        pair_counts[pair] = pair_counts.get(pair, 0) + count
 
     effective_anchor_engine_id = (
         anchor_engine_id if anchor_engine_id in engine_indices else None
@@ -725,24 +748,25 @@ def _calculate_ratings_together(
     )
 
 
-def _calculable_games(games: tuple) -> tuple:
+def _calculable_games(games: tuple, game_count: Callable[..., int] = _single_game_count) -> tuple:
     remaining = games
     while remaining:
         scores: dict[int, float] = {}
         game_counts: dict[int, int] = {}
         for game in remaining:
             white_score = _white_score(game.result)
+            count = game_count(game)
             scores[game.white_engine_id] = (
-                scores.get(game.white_engine_id, 0.0) + white_score
+                scores.get(game.white_engine_id, 0.0) + white_score * count
             )
             scores[game.black_engine_id] = (
-                scores.get(game.black_engine_id, 0.0) + 1.0 - white_score
+                scores.get(game.black_engine_id, 0.0) + (1.0 - white_score) * count
             )
             game_counts[game.white_engine_id] = (
-                game_counts.get(game.white_engine_id, 0) + 1
+                game_counts.get(game.white_engine_id, 0) + count
             )
             game_counts[game.black_engine_id] = (
-                game_counts.get(game.black_engine_id, 0) + 1
+                game_counts.get(game.black_engine_id, 0) + count
             )
         excluded = {
             engine_id
