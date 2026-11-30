@@ -45,6 +45,8 @@ const speed = ref(1)
 const spoilerFree = ref(false)
 const elapsed = ref(0)
 const error = ref('')
+const selectionError = ref('')
+const selectingPair = ref(false)
 const loading = ref(true)
 const selecting = ref(false)
 const connected = ref(true)
@@ -185,7 +187,9 @@ function timeControl(control?: TimeControl): string {
 }
 async function choose(id: string | number, tournamentId?: string | number): Promise<void> {
   const request = ++selection
+  selectingPair.value = id === playback.value?.pair_id
   selecting.value = true
+  selectionError.value = ''
   try {
     const selected = [...(channel.value?.games || []), ...(channel.value?.recent || [])].find(game => game.id === id)
     const value = await api.get<Playback>(`/api/tv/${encodeURIComponent(slug.value)}/games/${id}`, { signal: controller.signal, query: { tournament_id: tournamentId ?? selected?.tournament_id ?? playback.value?.game.tournament_id } })
@@ -198,9 +202,9 @@ async function choose(id: string | number, tournamentId?: string | number): Prom
     watched.add(String(id))
     error.value = ''
   } catch (reason) {
-    if (!controller.signal.aborted && request === selection) error.value = 'Game unavailable'
+    if (!controller.signal.aborted && request === selection) selectionError.value = 'Game unavailable'
   } finally {
-    if (request === selection) selecting.value = false
+    if (request === selection) { selecting.value = false; selectingPair.value = false }
   }
 }
 async function nextGame(): Promise<void> {
@@ -262,6 +266,8 @@ watch(slug, () => {
   controller = new AbortController()
   selection++
   selecting.value = false
+  selectingPair.value = false
+  selectionError.value = ''
   channel.value = null
   playback.value = null
   watched.clear()
@@ -313,6 +319,7 @@ onBeforeUnmount(() => {
       <input v-else v-model="search" type="search" placeholder="Find engine" aria-label="Find engine" />
     </header>
     <div v-if="error" class="inline-error" role="status">{{ error }} <button @click="refresh">Retry</button></div>
+    <div v-if="selectionError" class="inline-error" role="alert">{{ selectionError }}</div>
     <p v-if="loading" class="tv-empty">Loading…</p>
     <template v-else-if="!slug">
       <div class="channel-grid"><RouterLink v-for="item in directory" :key="item.slug" :to="`/tv/${item.slug}`" class="channel-card"><strong>{{ item.name }}</strong><span>{{ item.live }} live ↗</span></RouterLink></div>
@@ -326,9 +333,9 @@ onBeforeUnmount(() => {
           <label class="game-picker tv-colour"><span>Prefer colour</span><select v-model="colour"><option value="">Either colour</option><option value="white">White</option><option value="black">Black</option></select></label>
         </div>
         <div class="tv-controls">
-          <span class="playback-state">{{ status }}</span>
+          <span class="playback-state" role="status">{{ selecting ? 'Loading…' : status }}<template v-if="playback?.game.game_number"> · Half {{ playback.game.game_number % 2 ? 1 : 2 }}</template></span>
           <button :aria-pressed="paired" title="Play both halves at recorded move timings" @click="paired = !paired">Both halves</button>
-          <button v-if="playback?.pair_id" :disabled="selecting" @click="choose(playback.pair_id, playback.game.tournament_id)">Other half</button>
+          <button v-if="playback?.pair_id" :disabled="selecting" :aria-busy="selectingPair" title="Replay the paired game from its opening with colours reversed" @click="choose(playback.pair_id, playback.game.tournament_id)">{{ selectingPair ? 'Loading other half…' : 'Other half' }}</button>
           <button :disabled="!playback" :aria-label="paused ? 'Play' : 'Pause'" @click="paused = !paused">{{ paused ? 'Play' : 'Pause' }}</button>
           <select v-model.number="speed" aria-label="Playback speed"><option :value="1">1×</option><option :value="2">2×</option><option :value="4">4×</option><option :value="8">8×</option></select>
           <button :disabled="selecting || (!candidates.length && !(paired && playback?.pair_id && !watched.has(String(playback.pair_id))))" @click="nextGame">Next game</button>
