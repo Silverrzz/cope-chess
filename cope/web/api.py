@@ -1112,11 +1112,20 @@ class ViewerIdentityPayload(BaseModel):
 
 def register_api_routes(app: FastAPI) -> None:
     from cope.web import app as web_app
-    from cope.web.public_urls import public_url_catalog, rename_public_slug
+    from cope.web.public_urls import public_url_catalog, rename_public_slug, tournament_public_url
 
     @app.get("/api/public-urls")
     def public_urls(connection: sqlite3.Connection = Depends(web_app._database)):
         return _json(public_url_catalog(connection))
+
+    @app.get("/api/public-urls/tournaments/{token}")
+    def public_tournament_url(
+        token: str, connection: sqlite3.Connection = Depends(web_app._database)
+    ):
+        entry = tournament_public_url(connection, token)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Tournament not found.")
+        return _json(entry)
 
     @app.put("/api/admin/public-urls/{kind}/{resource_id}")
     def admin_rename_public_slug(
@@ -1553,6 +1562,19 @@ def register_api_routes(app: FastAPI) -> None:
     register_event_routes(app)
 
 
+    @app.get("/api/tournaments/{tournament_id}/rating-summaries")
+    def public_tournament_rating_summaries(
+        tournament_id: int,
+        request: Request,
+        connection: sqlite3.Connection = Depends(web_app._database),
+    ):
+        tournament = _require_tournament(connection, tournament_id)
+        if tournament.status == "draft" or web_app._is_event_tournament(connection, tournament_id):
+            raise HTTPException(status_code=404, detail="Tournament not found.")
+        if not tournament.config.rated or tournament.status not in {"finished", "aborted"}:
+            return _json([])
+        return _json(request.app.state.tournament_rating_summary_cache.get(connection, tournament_id))
+
     @app.get("/api/events/{slug}/tournaments/{tournament_id}")
     @app.get("/api/tournaments/{tournament_id}")
     def public_tournament(
@@ -1562,6 +1584,7 @@ def register_api_routes(app: FastAPI) -> None:
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=100, ge=25, le=200),
         cross_table: bool = Query(default=False),
+        include_rating_summaries: bool = True,
         schedule_page: int | None = Query(default=None, ge=1, le=10000000),
         result: Literal["draw", "decisive", "white-win", "black-win"] | None = Query(default=None),
         connection: sqlite3.Connection = Depends(web_app._database),
@@ -1705,8 +1728,8 @@ def register_api_routes(app: FastAPI) -> None:
                     engines,
                 ),
                 "rating_summaries": (
-                    web_app._tournament_rating_summaries(connection, tournament.id)
-                    if tournament.config.rated and tournament.status in {"finished", "aborted"}
+                    request.app.state.tournament_rating_summary_cache.get(connection, tournament.id)
+                    if include_rating_summaries and tournament.config.rated and tournament.status in {"finished", "aborted"}
                     else []
                 ),
                 "settings": _settings_rows(web_app._settings_view(connection, tournament)),

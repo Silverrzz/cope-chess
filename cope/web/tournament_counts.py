@@ -13,6 +13,8 @@ from cope.db import TournamentRecord, connect_database
 LOG = logging.getLogger(__name__)
 ACTIVE_REFRESH_SECONDS = 5
 ARCHIVE_REFRESH_SECONDS = 120
+ARCHIVE_BATCH_GAMES = 40_000
+ARCHIVE_BATCH_TOURNAMENTS = 32
 EMPTY_COUNTS = dict.fromkeys(
     ("total", "pairs", "pending", "assigned", "live", "finished", "abandoned"), 0
 )
@@ -31,6 +33,10 @@ class TournamentCountsCache:
         self._lock = Lock()
         self._duration_lock = Lock()
         self._durations: dict[int, tuple[float, int, int, float | None]] = {}
+
+    def peek(self, tournament_id: int) -> dict[str, int] | None:
+        entry = self._entries.get(tournament_id)
+        return entry.values.copy() if entry is not None else None
 
     def get(
         self,
@@ -108,7 +114,21 @@ class TournamentCountsCache:
                         due = archive if archived else active
                         due[tournament_id] = status
                 self._load(connection, active)
-                self._load(connection, archive)
+                batch: dict[int, str] = {}
+                games = 0
+                for tournament_id in sorted(
+                    archive,
+                    key=lambda tournament_id: (
+                        self._entries[tournament_id].updated_at
+                        if tournament_id in self._entries else 0
+                    ),
+                ):
+                    batch[tournament_id] = archive[tournament_id]
+                    entry = self._entries.get(tournament_id)
+                    games += entry.values["total"] if entry is not None else 2_000
+                    if games >= ARCHIVE_BATCH_GAMES or len(batch) >= ARCHIVE_BATCH_TOURNAMENTS:
+                        break
+                self._load(connection, batch)
                 self._entries = {
                     tournament_id: entry for tournament_id, entry in self._entries.items()
                     if tournament_id in statuses

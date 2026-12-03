@@ -112,7 +112,7 @@ from cope.domains.tools.catalogue import describe_job
 from cope.events.registry import event_arena_is_public as _event_arena_is_public
 from cope.web.forms import form_value
 from cope.web.estimate_cache import TournamentEstimateCache
-from cope.web.public_urls import public_redirect, public_url_catalog
+from cope.web.public_urls import public_redirect, tournament_public_url
 from cope.web.tournament_counts import TournamentCountsCache
 from cope.web.tournament_los import tournament_los
 from cope.version import app_version
@@ -706,6 +706,7 @@ def create_app(
     app.state.pending_tournament_snapshots = set()
     app.state.tournament_estimate_cache = TournamentEstimateCache()
     app.state.tournament_counts_cache = TournamentCountsCache()
+    app.state.tournament_rating_summary_cache = TournamentRatingSummaryCache()
     app.add_middleware(GZipMiddleware, minimum_size=1_000)
     frontend_assets = FRONTEND_DIST_DIR / "assets"
     if frontend_assets.is_dir():
@@ -1554,7 +1555,7 @@ def _social_preview_html(request: Request) -> str | None:
         if re.fullmatch(r"[1-9][0-9]{0,17}", token):
             tournament_id = int(token)
         else:
-            entry = public_url_catalog(connection)["paths"].get(f"/tournaments/{token}")
+            entry = tournament_public_url(connection, token)
             if entry is None:
                 return None
             tournament_id = entry["id"]
@@ -1598,23 +1599,15 @@ def _social_preview_html(request: Request) -> str | None:
                 f"{format_label}, {time_control}."
             )
         else:
-            summary = connection.execute(
-                """
-                SELECT COUNT(*) AS total,
-                       COUNT(*) FILTER (WHERE status = 'finished') AS finished
-                FROM games
-                WHERE tournament_id = ?
-                """,
-                (tournament.id,),
-            ).fetchone()
+            summary = request.app.state.tournament_counts_cache.peek(tournament.id)
             participant_count = len(tournament.config.participants)
             status = tournament.status.replace("_", " ").title()
             title = f"{tournament.name} | COPE Chess"
-            description = (
-                f"{format_label} tournament · {time_control} · "
-                f"{participant_count} engines · {summary['finished']} of "
-                f"{summary['total']} games complete · {status}."
+            progress = (
+                f"{summary['finished']} of {summary['total']} games complete · "
+                if summary is not None else ""
             )
+            description = f"{format_label} tournament · {time_control} · {participant_count} engines · {progress}{status}."
 
         template = FRONTEND_INDEX.read_text(encoding="utf-8")
         return _social_preview_document(
@@ -1622,6 +1615,7 @@ def _social_preview_html(request: Request) -> str | None:
             title=title,
             description=description,
             url=str(request.url),
+            tournament_id=tournament.id,
         )
     except Exception:
         return None
@@ -1636,6 +1630,7 @@ def _social_preview_document(
     title: str,
     description: str,
     url: str,
+    tournament_id: int | None = None,
 ) -> str:
     safe_title = escape(title, quote=True)
     safe_description = escape(description, quote=True)
@@ -1654,17 +1649,18 @@ def _social_preview_document(
         count=1,
         flags=re.IGNORECASE,
     )
-    tags = "\n    ".join(
-        (
-            '<meta property="og:site_name" content="COPE Chess" />',
-            '<meta property="og:type" content="website" />',
-            f'<meta property="og:title" content="{safe_title}" />',
-            f'<meta property="og:description" content="{safe_description}" />',
-            f'<meta property="og:url" content="{safe_url}" />',
-            f'<link rel="canonical" href="{safe_url}" />',
-        )
-    )
-    return document.replace("</head>", f"    {tags}\n  </head>", 1)
+    tags = [
+        '<meta property="og:site_name" content="COPE Chess" />',
+        '<meta property="og:type" content="website" />',
+        f'<meta property="og:title" content="{safe_title}" />',
+        f'<meta property="og:description" content="{safe_description}" />',
+        f'<meta property="og:url" content="{safe_url}" />',
+        f'<link rel="canonical" href="{safe_url}" />',
+    ]
+    if tournament_id is not None:
+        tags.append(f'<meta name="cope-tournament-id" content="{tournament_id}" />')
+    head = "\n    ".join(tags)
+    return document.replace("</head>", f"    {head}\n  </head>", 1)
 
 
 def _is_large_upload_request(request: Request) -> bool:
@@ -4066,6 +4062,26 @@ def _score_percent(points: float, scoring_opportunities: float) -> float:
     return points / scoring_opportunities * 100 if scoring_opportunities else 0.0
 
 
+class TournamentRatingSummaryCache:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+
+    def get(self, connection: sqlite3.Connection, tournament_id: int) -> list[dict[str, Any]]:
+        entry = self._entries.get(tournament_id)
+        if entry is not None and time.monotonic() - entry[0] < 30:
+            return entry[1]
+        with self._lock:
+            entry = self._entries.get(tournament_id)
+            if entry is not None and time.monotonic() - entry[0] < 30:
+                return entry[1]
+            summaries = _tournament_rating_summaries(connection, tournament_id)
+            if tournament_id not in self._entries and len(self._entries) >= 64:
+                self._entries.pop(next(iter(self._entries)))
+            self._entries[tournament_id] = time.monotonic(), summaries
+            return summaries
+
+
 def _tournament_rating_summaries(
     connection: sqlite3.Connection,
     tournament_id: int,
@@ -4080,6 +4096,8 @@ def _tournament_rating_summaries(
         """,
         (tournament_id,),
     ).fetchall()
+    if not commits:
+        return []
     history_by_list: dict[int, list[dict[str, Any]]] = {}
     for item in connection.execute(
         """

@@ -48,6 +48,7 @@ import type {
   MoveRecord,
   StreamEnvelope,
   TournamentDetailResponse,
+  TournamentRatingSummary,
 } from '@/components/public/types'
 
 type ViewerMode = 'focus' | 'cross'
@@ -136,6 +137,9 @@ const arenaElement = ref<HTMLElement | null>(null)
 const boardColumnElement = ref<HTMLElement | null>(null)
 
 let controller: AbortController | null = null
+let ratingController: AbortController | null = null
+let ratingTournamentId = ''
+let ratingRequestedAt = 0
 let eventSource: EventSource | null = null
 let streamKey = ''
 let refreshTimer: number | undefined
@@ -169,7 +173,7 @@ const activeTab = computed<TournamentTab>(() => {
 const schedulePage = computed(() => Math.min(10000000, Math.max(1, Math.floor(Number(queryValue(route.query.schedule_page)) || 1))))
 const requestedSchedulePage = computed(() => activeTab.value === 'games' ? schedulePage.value : undefined)
 const publishedRating = computed(() => data.value?.rating_summaries?.find((summary) => summary.rows.length))
-const eloHeading = computed(() => publishedRating.value ? 'Final Elo' : 'Provisional Elo')
+const eloHeading = computed(() => publishedRating.value ? 'Final Elo' : tournamentComplete.value ? 'Elo' : 'Provisional Elo')
 const eloUnavailable = computed(() => publishedRating.value
   ? 'No published rating from this tournament'
   : 'Available after completing games against rated opponents on a matching list')
@@ -412,6 +416,7 @@ onUpdated(() => {
 })
 
 onBeforeUnmount(() => {
+  ratingController?.abort()
   controller?.abort()
   window.clearTimeout(refreshTimer)
   if (arenaFitFrame !== undefined) window.cancelAnimationFrame(arenaFitFrame)
@@ -506,6 +511,7 @@ async function loadDetail(background: boolean, preferredGameId?: Identifier): Pr
         page: gamePage.value,
         result: gameResult.value,
         cross_table: viewerMode.value === 'cross' || undefined,
+        include_rating_summaries: false,
         schedule_page: requestedSchedulePage.value,
       },
       signal: request.signal,
@@ -513,6 +519,7 @@ async function loadDetail(background: boolean, preferredGameId?: Identifier): Pr
     if (request.signal.aborted) return
     if (!pinnedGameId && preferredGameId && response.viewer_locked) return loadDetail(background)
     applyDetail(response)
+    void loadRatingSummaries(response.tournament)
     loadError.value = ''
     if (!pendingGameNavigationId) connectStream()
   } catch (error) {
@@ -540,6 +547,9 @@ function applyDetail(response: TournamentDetailResponse): void {
   const followedLatest = selectedPly.value >= previousLength
   const existingMessages = data.value?.chat_messages || []
   response.chat_messages = mergeMessages(response.chat_messages || [], existingMessages)
+  if (data.value?.rating_summaries && sameId(data.value.tournament.id, response.tournament.id)) {
+    response.rating_summaries = data.value.rating_summaries
+  }
   data.value = response
   indexCrossTableGames(response.cross_table_games || [])
 
@@ -560,6 +570,33 @@ function applyDetail(response: TournamentDetailResponse): void {
   }
 
   updateManualFollowPause(response.viewer_game)
+}
+
+async function loadRatingSummaries(tournament: TournamentDetailResponse['tournament']): Promise<void> {
+  const id = String(tournament.id)
+  if (ratingTournamentId !== id) {
+    ratingController?.abort()
+    ratingController = null
+    ratingTournamentId = id
+    ratingRequestedAt = 0
+  }
+  if (!tournament.config?.rated || !['finished', 'aborted'].includes(tournament.status)
+    || ratingController || Date.now() - ratingRequestedAt < 30_000) return
+  const request = new AbortController()
+  ratingController = request
+  ratingRequestedAt = Date.now()
+  try {
+    const summaries = await api.get<TournamentRatingSummary[]>(`/api/tournaments/${encodeURIComponent(id)}/rating-summaries`, {
+      signal: request.signal,
+    })
+    if (!request.signal.aborted && data.value && tournamentId.value === id && sameId(data.value.tournament.id, id)) {
+      data.value.rating_summaries = summaries
+    }
+  } catch {
+    if (ratingController === request) ratingRequestedAt = 0
+  } finally {
+    if (ratingController === request) ratingController = null
+  }
 }
 
 const { viewerStreamUrl, syncViewerIdentity } = useViewerPresence()
