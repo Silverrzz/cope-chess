@@ -769,6 +769,7 @@ function handleSpectatorsChanged(event: Event): void {
 
 function applySnapshot(snapshot: LiveSnapshot): void {
   if (!data.value) return
+  if (snapshot.spectator_count !== undefined) data.value.spectator_count = snapshot.spectator_count
   const status = snapshot.tournament?.status
   const statusChanged = status !== undefined && status !== data.value.tournament.status
   const completed = statusChanged && (status === 'finished' || status === 'aborted')
