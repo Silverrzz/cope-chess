@@ -1803,7 +1803,7 @@ def register_api_routes(app: FastAPI) -> None:
                             rating_list.name in {
                                 "All-Round Bullet",
                                 "All-Round Rapid",
-                                "8CPU Top-Class Classical",
+                                "8CPU Top-Class Global Classical",
                             }
                             and any(tag["name"] == "Contains LLM" for tag in version_tags)
                         )
