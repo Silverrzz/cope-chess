@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -292,6 +293,7 @@ async def _store_engine_artifact_upload(
     *,
     build_hash: str,
     expected_sha256: str | None = None,
+    revalidate: Callable[[], None],
 ):
     maximum = int(
         os.environ.get("COPE_ENGINE_ARTIFACT_MAX_BYTES", str(1024 * 1024 * 1024))
@@ -299,6 +301,7 @@ async def _store_engine_artifact_upload(
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > maximum:
         raise HTTPException(status_code=413, detail="Engine artifact is too large.")
+    connection.commit()
     root = _engine_artifact_root()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = root / f".upload-{uuid.uuid4().hex}"
@@ -332,7 +335,15 @@ async def _store_engine_artifact_upload(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         destination = _engine_artifact_path(artifact_sha256)
         try:
+            stored_matches = (
+                destination.stat().st_size == size
+                and await asyncio.to_thread(sha256_file, destination) == artifact_sha256
+            )
+        except FileNotFoundError:
+            stored_matches = False
+        try:
             connection.execute("BEGIN IMMEDIATE")
+            revalidate()
             artifact = register_engine_artifact(
                 connection,
                 build_hash=build_hash,
@@ -343,11 +354,7 @@ async def _store_engine_artifact_upload(
                 platform=ARTIFACT_PLATFORM,
                 storage_key=artifact_sha256,
             )
-            if destination.exists():
-                stored_sha256 = await asyncio.to_thread(sha256_file, destination)
-                if destination.stat().st_size != size or stored_sha256 != artifact_sha256:
-                    os.replace(temporary, destination)
-            else:
+            if not stored_matches or not destination.is_file():
                 os.replace(temporary, destination)
             destination.chmod(0o600)
             connection.commit()
@@ -1424,17 +1431,21 @@ def register_api_routes(app: FastAPI) -> None:
         if re.fullmatch(r"[0-9a-f]{64}", build_hash) is None:
             raise HTTPException(status_code=422, detail="Build hash is invalid.")
         credential = _bearer_credential(request)
-        benchmarker = get_benchmarker_by_session_id(connection, credential) if credential else None
-        if benchmarker is None or benchmarker.status != "busy":
-            raise HTTPException(status_code=401, detail="A busy benchmarker session is required.")
-        running = connection.execute(
-            """SELECT 1 FROM benchmark_jobs
-               WHERE benchmarker_id = ? AND build_hash = ? AND status = 'running'
-               LIMIT 1""",
-            (benchmarker.id, build_hash),
-        ).fetchone()
-        if running is None:
-            raise HTTPException(status_code=409, detail="No matching benchmark job is running.")
+
+        def require_running_benchmark() -> None:
+            benchmarker = get_benchmarker_by_session_id(connection, credential) if credential else None
+            if benchmarker is None or benchmarker.status != "busy":
+                raise HTTPException(status_code=401, detail="A busy benchmarker session is required.")
+            running = connection.execute(
+                """SELECT 1 FROM benchmark_jobs
+                   WHERE benchmarker_id = ? AND build_hash = ? AND status = 'running'
+                   LIMIT 1""",
+                (benchmarker.id, build_hash),
+            ).fetchone()
+            if running is None:
+                raise HTTPException(status_code=409, detail="No matching benchmark job is running.")
+
+        require_running_benchmark()
         expected_sha256 = request.headers.get("x-cope-artifact-sha256", "")
         if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
             raise HTTPException(status_code=422, detail="Artifact SHA-256 header is invalid.")
@@ -1443,6 +1454,7 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             build_hash=build_hash,
             expected_sha256=expected_sha256,
+            revalidate=require_running_benchmark,
         )
         return _json({"artifact": _engine_artifact_spec(artifact)})
 
@@ -4108,10 +4120,17 @@ def register_api_routes(app: FastAPI) -> None:
                 status_code=409,
                 detail="The selected Dockerfile changed in data/engines. Save the version before uploading an artifact.",
             )
+
+        def require_current_build() -> None:
+            current = get_engine_version_record(connection, version_id)
+            if current is None or current.build_hash != version.build_hash or current.distribution != "managed":
+                raise HTTPException(status_code=409, detail="The engine build changed during the upload.")
+
         artifact = await _store_engine_artifact_upload(
             request,
             connection,
             build_hash=version.build_hash,
+            revalidate=require_current_build,
         )
         _publish_admin_change(web_app, request)
         return _json({
