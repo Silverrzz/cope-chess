@@ -120,15 +120,9 @@ class TournamentEstimator:
                 state="unavailable",
             )
 
-        telemetry = self._game_telemetry(tournament.id) if any(
-            game.status == "live" for game in tournament_games
-        ) else {}
-        completed_plies = [
-            item.plies
-            for game in tournament_games
-            if game.status == "finished"
-            if (item := telemetry.get(game.id)) is not None and item.plies > 0
-        ]
+        live_ids = [game.id for game in tournament_games if game.status == "live"]
+        completed_plies = self._recent_completed_plies(tournament_games) if live_ids else []
+        telemetry = self._game_telemetry(live_ids) if completed_plies else {}
         remaining_seconds = _remaining_runtime_seconds(
             tournament_games,
             future_games=future_games,
@@ -170,45 +164,48 @@ class TournamentEstimator:
             state=state,
         )
 
-    def _game_telemetry(self, tournament_id: int) -> dict[int, _GameTelemetry]:
+    def _recent_completed_plies(self, games: tuple[GameRecord, ...]) -> list[int]:
+        sample = heapq.nlargest(
+            RECENT_DURATION_WINDOW,
+            (game for game in games if game.status == "finished"),
+            key=lambda game: (game.finished_at or "", game.id),
+        )
+        if not sample:
+            return []
         rows = self.connection.execute(
             """
-            SELECT
-              game.id AS game_id,
-              (
-                SELECT MAX(last_move.ply)
-                FROM moves last_move
-                WHERE last_move.game_id = game.id
-              ) AS plies,
-              CASE WHEN game.status = 'live' THEN (
-                SELECT SUM(CASE WHEN live_move.is_book = 1 THEN 1 ELSE 0 END)
-                FROM moves live_move
-                WHERE live_move.game_id = game.id
-              ) ELSE 0 END AS book_plies,
-              CASE WHEN game.status = 'live' THEN (
-                SELECT SUM(live_move.time_ms)
-                FROM moves live_move
-                WHERE live_move.game_id = game.id
-              ) ELSE 0 END AS thinking_ms,
-              CASE WHEN game.status = 'live' THEN (
-                SELECT latest.clock_after_ms
-                FROM moves latest
-                WHERE latest.game_id = game.id AND latest.ply %% 2 = 1
-                ORDER BY latest.ply DESC
+            SELECT last_move.ply
+            FROM unnest(?::bigint[]) AS selected(game_id)
+            CROSS JOIN LATERAL (
+                SELECT ply
+                FROM moves
+                WHERE game_id = selected.game_id
+                ORDER BY ply DESC
                 LIMIT 1
-              ) END AS white_clock_ms,
-              CASE WHEN game.status = 'live' THEN (
-                SELECT latest.clock_after_ms
-                FROM moves latest
-                WHERE latest.game_id = game.id AND latest.ply %% 2 = 0
-                ORDER BY latest.ply DESC
-                LIMIT 1
-            ) END AS black_clock_ms
-            FROM games game
-            WHERE game.tournament_id = ?
-              AND game.status IN ('finished', 'live')
+            ) last_move
             """,
-            (tournament_id,),
+            ([game.id for game in sample],),
+        )
+        return [int(row["ply"]) for row in rows if row["ply"] > 0]
+
+    def _game_telemetry(self, game_ids: list[int]) -> dict[int, _GameTelemetry]:
+        rows = self.connection.execute(
+            """
+            SELECT selected.game_id, telemetry.*
+            FROM unnest(?::bigint[]) AS selected(game_id)
+            CROSS JOIN LATERAL (
+                SELECT MAX(ply) AS plies,
+                       COUNT(*) FILTER (WHERE is_book = 1) AS book_plies,
+                       SUM(time_ms) AS thinking_ms,
+                       (array_agg(clock_after_ms ORDER BY ply DESC)
+                           FILTER (WHERE mod(ply, 2) = 1))[1] AS white_clock_ms,
+                       (array_agg(clock_after_ms ORDER BY ply DESC)
+                           FILTER (WHERE mod(ply, 2) = 0))[1] AS black_clock_ms
+                FROM moves
+                WHERE game_id = selected.game_id
+            ) telemetry
+            """,
+            (game_ids,),
         )
         return {
             int(row["game_id"]): _GameTelemetry(

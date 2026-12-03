@@ -70,7 +70,6 @@ from cope.db import (
     list_engine_records,
     list_engines,
     list_games,
-    list_games_for_tournaments,
     list_events,
     list_moves,
     list_tournaments,
@@ -114,9 +113,10 @@ from cope.events.registry import event_arena_is_public as _event_arena_is_public
 from cope.web.forms import form_value
 from cope.web.estimate_cache import TournamentEstimateCache
 from cope.web.public_urls import public_redirect, public_url_catalog
+from cope.web.tournament_counts import TournamentCountsCache
 from cope.web.tournament_los import tournament_los
 from cope.version import app_version
-from cope.tournament.estimates import TournamentEstimate, TournamentEstimator, completed_tournament_estimate
+from cope.tournament.estimates import TournamentEstimate, completed_tournament_estimate
 
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -663,6 +663,7 @@ async def _web_lifespan(app: FastAPI):
 
     tasks = (
         asyncio.create_task(app.state.tournament_estimate_cache.run(app.state.db_path), name="tournament-estimates"),
+        asyncio.create_task(app.state.tournament_counts_cache.run(app.state.db_path), name="tournament-counts"),
         asyncio.create_task(run_guest_upload_maintenance(app.state.db_path), name="form-upload-maintenance"),
         asyncio.create_task(run_donor_snapshot_updates(app.state.db_path), name="donor-snapshot"),
         asyncio.create_task(app.state.discord_runtime.run(), name="discord-notifications"),
@@ -704,6 +705,7 @@ def create_app(
     app.state.tournament_snapshot_tasks = {}
     app.state.pending_tournament_snapshots = set()
     app.state.tournament_estimate_cache = TournamentEstimateCache()
+    app.state.tournament_counts_cache = TournamentCountsCache()
     app.add_middleware(GZipMiddleware, minimum_size=1_000)
     frontend_assets = FRONTEND_DIST_DIR / "assets"
     if frontend_assets.is_dir():
@@ -3136,7 +3138,8 @@ def _home_tournament_cards(
     connection: sqlite3.Connection,
     engines: dict[int, str],
     *,
-    estimate_cache: TournamentEstimateCache | None = None,
+    estimate_cache: TournamentEstimateCache,
+    counts_cache: TournamentCountsCache,
 ) -> list[dict[str, Any]]:
     cards: list[dict[str, Any]] = []
     event_tournament_ids = _puzzle_gauntlet_tournament_ids(connection)
@@ -3151,8 +3154,8 @@ def _home_tournament_cards(
         tournaments,
         engines,
         include_completed_estimates=False,
-        include_active_estimates=False,
         estimate_cache=estimate_cache,
+        counts_cache=counts_cache,
     )
     for tournament, summary in zip(tournaments, summaries, strict=True):
         active_games = list_active_games(
@@ -4167,294 +4170,68 @@ def _tournament_rating_summaries(
     return summaries
 
 
-def _tournament_summary(
-    connection: sqlite3.Connection,
-    tournament: TournamentRecord,
-    engines: dict[int, str],
-    *,
-    estimator: TournamentEstimator | None = None,
-    games: tuple[GameRecord, ...] | None = None,
-    summary: dict[str, int] | None = None,
-    estimate: Any | None = None,
-) -> dict[str, Any]:
-    tournament_games = tuple(
-        game
-        for game in (
-            games if games is not None else list_games(connection, tournament.id)
-        )
-        if game.record_eligible
-    )
-    game_summary = summary if summary is not None else _summarize_games(tournament_games)
-    tournament_estimate = estimate or (estimator or TournamentEstimator(connection)).estimate(
-        tournament,
-        tournament_games,
-    )
-    participant_names = [
-        engines.get(engine_id, f"Engine {engine_id}")
-        for engine_id in tournament.config.participants
-    ]
-    total_games = game_summary["total"]
-    finished_games = game_summary["finished"]
-    return {
-        "record": tournament,
-        "summary": game_summary,
-        "participant_names": participant_names,
-        "participant_preview": participant_names[:6],
-        "participant_overflow": max(0, len(participant_names) - 6),
-        "participant_count": len(participant_names),
-        "progress_percent": round(finished_games / total_games * 100) if total_games else 0,
-        "time_control": _time_control_label(tournament.config.time_control),
-        "format": "Historical results" if tournament.historical else tournament.config.format.value.replace("_", " ").title(),
-        "estimate": tournament_estimate.to_dict(),
-    }
-
-
 def _tournament_summaries(
     connection: sqlite3.Connection,
     tournaments: tuple[TournamentRecord, ...],
     engines: dict[int, str],
     *,
-    estimator: TournamentEstimator | None = None,
+    estimate_cache: TournamentEstimateCache,
+    counts_cache: TournamentCountsCache,
     include_completed_estimates: bool = True,
-    include_active_estimates: bool = True,
-    estimate_cache: TournamentEstimateCache | None = None,
 ) -> list[dict[str, Any]]:
-    if not tournaments:
-        return []
-    tournament_ids = tuple(tournament.id for tournament in tournaments)
-    placeholders = ", ".join("?" for _ in tournament_ids)
-    duration_columns = (
-        """
-               COUNT(*) FILTER (
-                 WHERE status = 'finished'
-                   AND started_at IS NOT NULL
-                   AND finished_at IS NOT NULL
-                   AND finished_at::timestamptz > started_at::timestamptz
-                   AND finished_at::timestamptz
-                     <= started_at::timestamptz + INTERVAL '7 days'
-               ) AS duration_sample,
-               percentile_cont(0.5) WITHIN GROUP (
-                 ORDER BY EXTRACT(
-                   EPOCH FROM (
-                     finished_at::timestamptz - started_at::timestamptz
-                   )
-                 )
-               ) FILTER (
-                 WHERE status = 'finished'
-                   AND started_at IS NOT NULL
-                   AND finished_at IS NOT NULL
-                   AND finished_at::timestamptz > started_at::timestamptz
-                   AND finished_at::timestamptz
-                     <= started_at::timestamptz + INTERVAL '7 days'
-               ) AS median_game_seconds
-        """
-        if include_completed_estimates
-        else "0 AS duration_sample, NULL::double precision AS median_game_seconds"
-    )
-    rows = connection.execute(
-        f"""
-        SELECT tournament_id,
-               COUNT(*) AS total,
-               COUNT(*) FILTER (WHERE status = 'pending') AS pending,
-               COUNT(*) FILTER (WHERE status = 'assigned') AS assigned,
-               COUNT(*) FILTER (WHERE status = 'live') AS live,
-               COUNT(*) FILTER (WHERE status = 'finished') AS finished,
-               COUNT(*) FILTER (WHERE status = 'abandoned') AS abandoned,
-               (
-                 SELECT COUNT(*)
-                 FROM (
-                   SELECT 1
-                   FROM tournament_games pair_game
-                   WHERE pair_game.tournament_id = tournament_games.tournament_id
-                     AND pair_game.record_eligible = 1
-                   GROUP BY
-                     LEAST(pair_game.white_engine_id, pair_game.black_engine_id),
-                     GREATEST(pair_game.white_engine_id, pair_game.black_engine_id),
-                     pair_game.opening_id,
-                     pair_game.match_id,
-                     (pair_game.game_number - 1) / 2,
-                     pair_game.tiebreak_kind,
-                     pair_game.source_tournament_id
-                 ) game_pairs
-               ) AS pairs,
-               {duration_columns}
-        FROM tournament_games
-        WHERE tournament_id IN ({placeholders}) AND record_eligible = 1
-        GROUP BY tournament_id
-        """,
-        tournament_ids,
-    )
-    stats = {
-        int(row["tournament_id"]): {
-            "summary": {
-                "total": int(row["total"]),
-                "pairs": int(row["pairs"]),
-                "pending": int(row["pending"]),
-                "assigned": int(row["assigned"]),
-                "live": int(row["live"]),
-                "finished": int(row["finished"]),
-                "abandoned": int(row["abandoned"]),
-            },
-            "duration_sample": int(row["duration_sample"]),
-            "median_game_seconds": (
-                float(row["median_game_seconds"])
-                if row["median_game_seconds"] is not None
-                else None
-            ),
-        }
-        for row in rows
-    }
-    active_ids = tuple(
-        tournament.id
-        for tournament in tournaments
-        if include_active_estimates
-        and estimate_cache is None
-        and tournament.status not in {"finished", "aborted"}
-    )
-    games_by_tournament: dict[int, list[GameRecord]] = {
-        tournament_id: [] for tournament_id in active_ids
-    }
-    for game in list_games_for_tournaments(connection, active_ids):
-        if game.record_eligible:
-            games_by_tournament[game.tournament_id].append(game)
-    shared_estimator = estimator or TournamentEstimator(connection)
-    result: list[dict[str, Any]] = []
-    empty_summary = {
-        "total": 0,
-        "pairs": 0,
-        "pending": 0,
-        "assigned": 0,
-        "live": 0,
-        "finished": 0,
-        "abandoned": 0,
-    }
+    counts = counts_cache.get(connection, tournaments)
+    summaries = []
     for tournament in tournaments:
-        values = stats.get(tournament.id)
-        game_summary = dict(values["summary"]) if values is not None else dict(empty_summary)
-        tournament_games = tuple(games_by_tournament.get(tournament.id, ()))
+        summary = counts[tournament.id]
+        total = summary["total"]
+        finished = summary["finished"]
         if tournament.status in {"finished", "aborted"}:
-            tournament_estimate = completed_tournament_estimate(
-                tournament,
-                total_games=game_summary["total"],
-                median_game_seconds=(
-                    values["median_game_seconds"] if values is not None else None
-                ),
-                sample_size=(values["duration_sample"] if values is not None else 0),
+            sample, median = (
+                counts_cache.completed_durations(connection, tournament.id, finished)
+                if include_completed_estimates
+                else (0, None)
             )
-        elif estimate_cache is not None and (cached_estimate := estimate_cache.get(tournament)) is not None:
-            tournament_estimate = cached_estimate
-        elif estimate_cache is not None or not include_active_estimates:
-            tournament_estimate = TournamentEstimate(
-                estimated_finish_at=None,
-                estimated_remaining_seconds=None,
-                median_game_seconds=None,
-                sample_size=0,
-                remaining_games=max(
-                    0,
-                    game_summary["total"]
-                    - game_summary["finished"]
-                    - game_summary["abandoned"],
-                ),
-                projected_total_games=game_summary["total"],
-                concurrency=tournament.config.concurrency,
-                confidence="unavailable",
-                basis="unavailable",
-                state="paused" if tournament.status == "paused" else "unavailable",
+            estimate = completed_tournament_estimate(
+                tournament, total_games=total, median_game_seconds=median, sample_size=sample
             )
         else:
-            tournament_estimate = shared_estimator.estimate(tournament, tournament_games)
-        result.append(
-            _tournament_summary(
-                connection,
-                tournament,
-                engines,
-                estimator=shared_estimator,
-                games=tournament_games,
-                summary=game_summary,
-                estimate=tournament_estimate,
-            )
+            estimate = estimate_cache.get(tournament)
+            if estimate is None:
+                estimate = TournamentEstimate(
+                    estimated_finish_at=None,
+                    estimated_remaining_seconds=None,
+                    median_game_seconds=None,
+                    sample_size=0,
+                    remaining_games=max(0, total - finished - summary["abandoned"]),
+                    projected_total_games=total,
+                    concurrency=tournament.config.concurrency,
+                    confidence="unavailable",
+                    basis="unavailable",
+                    state="paused" if tournament.status == "paused" else "unavailable",
+                )
+        names = [
+            engines.get(engine_id, f"Engine {engine_id}")
+            for engine_id in tournament.config.participants
+        ]
+        summaries.append(
+            {
+                "record": tournament,
+                "summary": summary,
+                "participant_names": names,
+                "participant_preview": names[:6],
+                "participant_overflow": max(0, len(names) - 6),
+                "participant_count": len(names),
+                "progress_percent": round(finished / total * 100) if total else 0,
+                "time_control": _time_control_label(tournament.config.time_control),
+                "format": (
+                    "Historical results"
+                    if tournament.historical
+                    else tournament.config.format.value.replace("_", " ").title()
+                ),
+                "estimate": estimate.to_dict(),
+            }
         )
-    return result
-
-
-def _summarize_games(games: tuple[GameRecord, ...]) -> dict[str, int]:
-    summary = {
-        "total": len(games),
-        "pairs": len({_game_pair_key(game) for game in games}),
-        "pending": 0,
-        "assigned": 0,
-        "live": 0,
-        "finished": 0,
-        "abandoned": 0,
-    }
-    for game in games:
-        summary[game.status] = summary.get(game.status, 0) + 1
-    return summary
-
-
-def _tournament_game_summary(
-    connection: sqlite3.Connection,
-    tournament_id: int,
-) -> dict[str, int]:
-    summary = {
-        "total": 0,
-        "pairs": 0,
-        "pending": 0,
-        "assigned": 0,
-        "live": 0,
-        "finished": 0,
-        "abandoned": 0,
-    }
-    rows = connection.execute(
-        """
-        SELECT status, COUNT(*) AS count
-        FROM tournament_games
-        WHERE tournament_id = ? AND record_eligible = 1
-        GROUP BY status
-        """,
-        (tournament_id,),
-    )
-    for row in rows:
-        count = int(row["count"])
-        summary[row["status"]] = count
-        summary["total"] += count
-    pair_row = connection.execute(
-        """
-        SELECT COUNT(*) AS count
-        FROM (
-          SELECT 1
-          FROM tournament_games
-          WHERE tournament_id = ? AND record_eligible = 1
-          GROUP BY
-            LEAST(white_engine_id, black_engine_id),
-            GREATEST(white_engine_id, black_engine_id),
-            opening_id,
-            match_id,
-            (game_number - 1) / 2,
-            tiebreak_kind,
-            source_tournament_id
-        ) game_pairs
-        """,
-        (tournament_id,),
-    ).fetchone()
-    if pair_row is not None:
-        summary["pairs"] = int(pair_row["count"])
-    return summary
-
-
-def _game_pair_key(game: GameRecord) -> tuple[int, int, int | None, int | None, int, str | None, int | None]:
-    first_engine_id, second_engine_id = sorted(
-        (game.white_engine_id, game.black_engine_id)
-    )
-    return (
-        first_engine_id,
-        second_engine_id,
-        game.opening_id,
-        game.match_id,
-        (game.game_number - 1) // 2,
-        game.tiebreak_kind,
-        game.source_tournament_id,
-    )
+    return summaries
 
 
 def _settings_view(

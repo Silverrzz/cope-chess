@@ -221,7 +221,6 @@ from cope.runner.scheduler import (
     remove_running_tournament_participant,
     start_tournament,
 )
-from cope.tournament.estimates import TournamentEstimator
 
 
 def _current_bootstrap_admin(request, connection, *, exclusive=False):
@@ -1479,6 +1478,7 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             engines,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )
         for item in running_tournaments:
             summary = item["tournament"]
@@ -1513,7 +1513,6 @@ def register_api_routes(app: FastAPI) -> None:
         connection: sqlite3.Connection = Depends(web_app._database),
     ):
         engines = web_app._engine_names(connection)
-        estimator = TournamentEstimator(connection)
         event_tournament_ids = web_app._event_linked_tournament_ids(connection)
         available_tournaments = tuple(
             tournament
@@ -1530,10 +1529,9 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             tournaments,
             engines,
-            estimator=estimator,
             include_completed_estimates=False,
-            include_active_estimates=False,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )
         for item in items:
             item["spectator_count"] = request.app.state.stream_hub.tournament_spectator_count(
@@ -1589,6 +1587,7 @@ def register_api_routes(app: FastAPI) -> None:
             (tournament,),
             engines,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )[0]
         result_types = (result,) if result else None
         total_games = count_games(connection, tournament.id, status="finished", result_types=result_types)
@@ -2514,7 +2513,6 @@ def register_api_routes(app: FastAPI) -> None:
         connection: sqlite3.Connection = Depends(web_app._database),
     ):
         engines = web_app._engine_names(connection)
-        estimator = TournamentEstimator(connection)
         event_tournament_ids = web_app._puzzle_gauntlet_tournament_ids(connection)
         available_tournaments = tuple(
             tournament
@@ -2530,10 +2528,9 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             tournaments,
             engines,
-            estimator=estimator,
             include_completed_estimates=False,
-            include_active_estimates=False,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )
         return _json(
             {
@@ -2680,6 +2677,7 @@ def register_api_routes(app: FastAPI) -> None:
             (tournament,),
             engines,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )[0]
         total_games = count_games(
             connection,
