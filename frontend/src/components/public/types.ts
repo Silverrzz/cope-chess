@@ -311,6 +311,7 @@ export interface TournamentDetailResponse {
 
 export interface LiveSnapshot {
   tournament?: Partial<TournamentRecord>
+  spectator_count?: number
   game?: GameRecord | null
   opening?: OpeningRecord | null
   moves?: MoveRecord[]

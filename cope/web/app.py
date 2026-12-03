@@ -147,6 +147,9 @@ TOURNAMENT_ACTIONS: dict[str, dict[str, str]] = {
 }
 CONNECTED_WORKER_STATUSES = {"connected", "downloading", "ready", "busy"}
 WORKER_RECENT_SECONDS = 60
+SPECTATOR_MIN_CONNECTION_S = 2.0
+SPECTATOR_RECONNECT_GRACE_S = 5.0
+SPECTATOR_UPDATE_INTERVAL_S = 2.0
 
 
 class StreamBacklogExceeded(RuntimeError):
@@ -168,6 +171,7 @@ class StreamSubscription:
         self.viewer_id = ""
         self.viewer_name = ""
         self.viewer_previous_name = ""
+        self.connected_at = time.monotonic()
 
     def enqueue(self, event: StreamEnvelope) -> None:
         if self.closed or event.type in self.excluded_types:
@@ -199,6 +203,8 @@ class StreamHub:
         self._seq_by_topic: dict[str, int] = {}
         self._subscribers: dict[str, set[StreamSubscription]] = {}
         self._non_spectator_subscriptions: set[StreamSubscription] = set()
+        self._recent_spectators: dict[str, dict[str, float]] = {}
+        self._published_spectator_counts: dict[str, int] = {}
         self._internal_clients: set[asyncio.Queue[StreamEnvelope | None]] = set()
         self._tournament_live: dict[int, dict[int, dict[str, Any]]] = {}
         self._event_tournaments: dict[int, set[int]] = {}
@@ -239,26 +245,39 @@ class StreamHub:
     def unsubscribe(self, subscription: StreamSubscription) -> None:
         with self._lock:
             subscription.closed = True
+            now = time.monotonic()
+            retain_presence = (
+                subscription not in self._non_spectator_subscriptions
+                and bool(subscription.viewer_id)
+                and now - subscription.connected_at >= SPECTATOR_MIN_CONNECTION_S
+            )
             self._non_spectator_subscriptions.discard(subscription)
             for topic in subscription.topics:
                 subscribers = self._subscribers.get(topic)
-                if subscribers is None:
+                if subscribers is None or subscription not in subscribers:
                     continue
+                if retain_presence and topic.startswith(("tournament.", "event.")):
+                    self._recent_spectators.setdefault(topic, {})[subscription.viewer_id] = (
+                        now + SPECTATOR_RECONNECT_GRACE_S
+                    )
                 subscribers.discard(subscription)
                 if not subscribers:
                     self._subscribers.pop(topic, None)
 
     def tournament_spectator_count(self, tournament_id: int) -> int:
         with self._lock:
-            return len(self._tournament_spectators(tournament_id))
+            return self._spectator_count(self._tournament_spectator_topics(tournament_id), time.monotonic())
 
-    def _tournament_spectators(self, tournament_id: int) -> set[StreamSubscription]:
-        subscriptions = self._spectator_subscribers(f"tournament.{tournament_id}")
+    def _tournament_spectator_topics(self, tournament_id: int) -> set[str]:
+        topics = {f"tournament.{tournament_id}"}
         for event_id in self._tournament_events.get(tournament_id, ()):
-            subscriptions.update(self._spectator_subscribers(f"event.{event_id}"))
-            for linked_tournament_id in self._event_tournaments.get(event_id, ()):
-                subscriptions.update(self._spectator_subscribers(f"tournament.{linked_tournament_id}"))
-        return subscriptions
+            topics.update(self._event_spectator_topics(event_id))
+        return topics
+
+    def _event_spectator_topics(self, event_id: int) -> set[str]:
+        return {f"event.{event_id}"} | {
+            f"tournament.{tournament_id}" for tournament_id in self._event_tournaments.get(event_id, ())
+        }
 
     def update_viewer_identity(self, viewer_id: str, name: str, previous_name: str) -> None:
         with self._lock:
@@ -271,7 +290,9 @@ class StreamHub:
     def tournament_viewers(self, tournament_id: int) -> list[dict[str, Any]]:
         with self._lock:
             viewers: dict[str, dict[str, Any]] = {}
-            for subscription in self._tournament_spectators(tournament_id):
+            for subscription in set().union(*(
+                self._spectator_subscribers(topic) for topic in self._tournament_spectator_topics(tournament_id)
+            )):
                 key = subscription.viewer_id or str(id(subscription))
                 name = subscription.viewer_name or subscription.viewer_previous_name
                 source = "current" if subscription.viewer_name else "history" if name else "anonymous"
@@ -298,10 +319,7 @@ class StreamHub:
 
     def event_spectator_count(self, event_id: int) -> int:
         with self._lock:
-            subscriptions = self._spectator_subscribers(f"event.{event_id}")
-            for tournament_id in self._event_tournaments.get(event_id, ()):
-                subscriptions.update(self._spectator_subscribers(f"tournament.{tournament_id}"))
-            return len(subscriptions)
+            return self._spectator_count(self._event_spectator_topics(event_id), time.monotonic())
 
     def _spectator_subscribers(self, topic: str) -> set[StreamSubscription]:
         return {
@@ -310,62 +328,59 @@ class StreamHub:
             if not subscription.closed
         }
 
-    def publish_event_spectators(self, event_id: int) -> int:
-        with self._lock:
-            tournament_ids = tuple(self._event_tournaments.get(event_id, ()))
-        count = self.event_spectator_count(event_id)
-        data = {"event_id": event_id, "spectator_count": count}
-        self.publish(f"event.{event_id}", "spectators.changed", data, source="web")
-        for tournament_id in tournament_ids:
-            self.publish(
-                f"tournament.{tournament_id}",
-                "spectators.changed",
-                {**data, "tournament_id": tournament_id},
-                source="web",
+    def _spectator_count(self, topics: set[str], now: float) -> int:
+        identities: set[str | StreamSubscription] = set()
+        for topic in topics:
+            identities.update(
+                subscription.viewer_id or subscription
+                for subscription in self._spectator_subscribers(topic)
+                if now - subscription.connected_at >= SPECTATOR_MIN_CONNECTION_S
             )
-        return count
+            identities.update(
+                viewer_id for viewer_id, expiry in self._recent_spectators.get(topic, {}).items()
+                if expiry > now
+            )
+        return len(identities)
 
-    def publish_tournament_spectators(self, tournament_id: int) -> int:
-        tournament_topic = f"tournament.{tournament_id}"
-        topics = (tournament_topic, "tournament-spectators")
-        dispatches: list[tuple[StreamEnvelope, tuple[StreamSubscription, ...]]] = []
+    def publish_spectator_updates(self) -> None:
+        changes: list[tuple[str, str, int, int]] = []
         with self._lock:
-            event_ids = tuple(self._tournament_events.get(tournament_id, ()))
-            subscriptions = self._spectator_subscribers(tournament_topic)
-            for event_id in event_ids:
-                subscriptions.update(self._spectator_subscribers(f"event.{event_id}"))
-                for linked_tournament_id in self._event_tournaments.get(event_id, ()):
-                    subscriptions.update(self._spectator_subscribers(f"tournament.{linked_tournament_id}"))
-            spectator_count = len(subscriptions)
-            data = {
-                "tournament_id": tournament_id,
-                "spectator_count": spectator_count,
+            now = time.monotonic()
+            for topic, identities in tuple(self._recent_spectators.items()):
+                recent = {viewer_id: expiry for viewer_id, expiry in identities.items() if expiry > now}
+                if recent:
+                    self._recent_spectators[topic] = recent
+                else:
+                    del self._recent_spectators[topic]
+            topics = {
+                topic for topic in self._subscribers.keys() | self._recent_spectators.keys()
+                if topic.startswith(("tournament.", "event."))
             }
-            for topic in topics:
-                seq = self._seq_by_topic.get(topic, 0) + 1
-                self._seq_by_topic[topic] = seq
-                event = make_stream_event(
-                    topic,
-                    "spectators.changed",
-                    data,
-                    source="web",
-                    seq=seq,
-                    event_id=f"{topic}:{seq}",
+            for topic in tuple(topics):
+                kind, _, identifier = topic.partition(".")
+                topics.update(
+                    self._tournament_spectator_topics(int(identifier)) if kind == "tournament"
+                    else self._event_spectator_topics(int(identifier))
                 )
-                dispatches.append((event, tuple(self._subscribers.get(topic, ()))))
-            loop = self._loop
-        if loop is not None:
-            for event, subscribers in dispatches:
-                for subscription in subscribers:
-                    loop.call_soon_threadsafe(subscription.enqueue, event)
-        for event_id in event_ids:
-            self.publish(
-                f"event.{event_id}",
-                "spectators.changed",
-                {"event_id": event_id, "tournament_id": tournament_id, "spectator_count": spectator_count},
-                source="web",
-            )
-        return spectator_count
+            counts: dict[str, int] = {}
+            for topic in topics | self._published_spectator_counts.keys():
+                kind, _, identifier = topic.partition(".")
+                scope_id = int(identifier)
+                related = (
+                    self._tournament_spectator_topics(scope_id) if kind == "tournament"
+                    else self._event_spectator_topics(scope_id)
+                )
+                count = self._spectator_count(related, now)
+                if count:
+                    counts[topic] = count
+                if count != self._published_spectator_counts.get(topic, 0):
+                    changes.append((topic, kind, scope_id, count))
+            self._published_spectator_counts = counts
+        for topic, kind, scope_id, count in changes:
+            data = {f"{kind}_id": scope_id, "spectator_count": count}
+            self.publish(topic, "spectators.changed", data)
+            if kind == "tournament":
+                self.publish("tournament-spectators", "spectators.changed", data)
 
     def register_internal_client(self) -> asyncio.Queue[StreamEnvelope | None]:
         queue: asyncio.Queue[StreamEnvelope | None] = asyncio.Queue(maxsize=self._max_queue)
@@ -610,6 +625,12 @@ def _enqueue_ephemeral_subscribers(
         subscription.enqueue_ephemeral(event)
 
 
+async def _publish_spectator_updates(hub: StreamHub) -> None:
+    while True:
+        await asyncio.sleep(SPECTATOR_UPDATE_INTERVAL_S)
+        hub.publish_spectator_updates()
+
+
 @contextlib.asynccontextmanager
 async def _web_lifespan(app: FastAPI):
     from cope.domains.artifacts.cleanup import run_guest_upload_maintenance
@@ -620,6 +641,7 @@ async def _web_lifespan(app: FastAPI):
         asyncio.create_task(run_guest_upload_maintenance(app.state.db_path), name="form-upload-maintenance"),
         asyncio.create_task(run_donor_snapshot_updates(app.state.db_path), name="donor-snapshot"),
         asyncio.create_task(app.state.discord_runtime.run(), name="discord-notifications"),
+        asyncio.create_task(_publish_spectator_updates(app.state.stream_hub), name="spectator-counts"),
     )
     try:
         yield
@@ -940,10 +962,9 @@ def create_app(
                 excluded_types=frozenset({"engine.info"}) if cross_table else None,
                 viewer_id=request.query_params.get("viewer_id", ""),
             )
-            if counts_as_spectator:
-                hub.publish_tournament_spectators(tournament_id)
             try:
                 initial_snapshot = await asyncio.to_thread(snapshot)
+                initial_snapshot["spectator_count"] = hub.tournament_spectator_count(tournament_id)
                 yield sse_stream_event(
                     hub.make_private_event(
                         topic,
@@ -972,8 +993,6 @@ def create_app(
                     yield sse_stream_event(event)
             finally:
                 hub.unsubscribe(subscription)
-                if counts_as_spectator:
-                    hub.publish_tournament_spectators(tournament_id)
 
         return StreamingResponse(
             stream(),
@@ -1053,7 +1072,6 @@ def create_app(
         async def stream():
             topic = f"event.{event.id}"
             subscription = hub.subscribe(topic, viewer_id=request.query_params.get("viewer_id", ""))
-            hub.publish_event_spectators(event.id)
             try:
                 yield sse_stream_event(
                     hub.make_private_event(
@@ -1082,7 +1100,6 @@ def create_app(
                     yield sse_stream_event(stream_event)
             finally:
                 hub.unsubscribe(subscription)
-                hub.publish_event_spectators(event.id)
 
         return StreamingResponse(
             stream(),

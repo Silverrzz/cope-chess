@@ -769,6 +769,7 @@ function handleSpectatorsChanged(event: Event): void {
 
 function applySnapshot(snapshot: LiveSnapshot): void {
   if (!data.value) return
+  if (snapshot.spectator_count !== undefined) data.value.spectator_count = snapshot.spectator_count
   if (requestedSchedulePage.value && (
     snapshot.tournament?.status !== undefined && snapshot.tournament.status !== data.value.tournament.status
     || snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.active_games, true)
