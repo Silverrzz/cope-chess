@@ -37,6 +37,7 @@ interface RatingsResponse {
   rating_list: RatingListRecord | null
   rating_lists: RatingListRecord[]
   ratings: RatingRecord[]
+  represented_games?: number
   filter_options: { opponent_ids_by_engine: Record<string, number[]> }
 }
 
@@ -90,7 +91,7 @@ const displayedRatings = computed(() => {
   })
   return onlyBestVersions.value ? bestVersionRatings(filtered) : filtered
 })
-const representedGames = computed(() => Math.max(0, Math.round((data.value?.ratings ?? []).reduce((sum, row) => sum + row.games_played, 0) / 2)))
+const representedGames = computed(() => data.value?.represented_games ?? Math.round((data.value?.ratings ?? []).reduce((sum, row) => sum + row.games_played, 0) / 2))
 const pgnEngineOptions = computed(() => (data.value?.ratings ?? []).map((row) => ({
   id: engineId(row.engine),
   name: row.engine.name,
@@ -98,8 +99,14 @@ const pgnEngineOptions = computed(() => (data.value?.ratings ?? []).map((row) =>
   games: row.games_played,
 })))
 
-onMounted(load)
-onBeforeUnmount(() => controller?.abort())
+onMounted(() => {
+  document.addEventListener('visibilitychange', refreshVisibleRatings)
+  void load()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', refreshVisibleRatings)
+  controller?.abort()
+})
 watch(routeRatingList, (next, previous) => {
   if (next !== previous) {
     pgnModalOpen.value = false
@@ -113,6 +120,10 @@ function toggleTag(value: string | number): void {
   selectedTags.value = selectedTags.value.includes(id)
     ? selectedTags.value.filter((tag) => tag !== id)
     : [...selectedTags.value, id]
+}
+
+function refreshVisibleRatings(): void {
+  if (document.visibilityState === 'visible' && !loading.value) void load()
 }
 
 async function load(): Promise<void> {

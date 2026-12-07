@@ -1780,57 +1780,63 @@ def register_api_routes(app: FastAPI) -> None:
             (item for item in rating_lists if item.id == selected_id),
             rating_lists[0] if rating_lists else None,
         )
-        opponent_ids_by_engine: dict[str, list[int]] = {}
-        if rating_list is not None:
-            for row in connection.execute(
-                """
-                SELECT DISTINCT engine_id, opponent_engine_id
-                FROM rating_list_history
-                WHERE rating_list_id = ?
-                ORDER BY engine_id, opponent_engine_id
-                """,
-                (rating_list.id,),
-            ):
-                opponent_ids_by_engine.setdefault(str(row["engine_id"]), []).append(
-                    int(row["opponent_engine_id"])
-                )
         rows = list_rating_rows(connection, rating_list.id) if rating_list else []
-        ratings = jsonable_encoder(rows)
+        ratings = []
         if rows:
             tags = engine_version_tags.tags_by_version(connection)
             hidden = {row["id"] for row in connection.execute(
                 "SELECT id FROM engine_versions WHERE public_hidden AND id = ANY(?)",
                 ([row.engine.engine_id for row in rows],),
             )}
-            for rating in ratings:
+            list_slugs = {row["slug"] for row in connection.execute(
+                "SELECT slug FROM public_slugs WHERE kind = 'rating' AND scope_id = 0 AND resource_id = ?",
+                (rating_list.id,),
+            )}
+            for rating in jsonable_encoder(rows):
                 engine = rating["engine"]
                 version_id = engine["engine_id"]
                 version_tags = tags.get(version_id, [])
-                engine["tags"] = version_tags
-                engine["public_hidden"] = version_id in hidden or (
+                if version_id in hidden or (
                     engine["name"] == "Caissa"
                     and (
-                        rating_list.name == "Top-Class Global Blitz"
+                        "top-class-global-blitz" in list_slugs
                         or (
-                            rating_list.name in {
-                                "All-Round Bullet",
-                                "All-Round Rapid",
-                                "8CPU Top-Class Global Classical",
-                            }
+                            bool(list_slugs & {"all-round-bullet", "all-round-rapid", "8cpu-top-class-classical"})
                             and any(tag["name"] == "Contains LLM" for tag in version_tags)
                         )
                     )
+                ):
+                    continue
+                engine["tags"] = version_tags
+                ratings.append(rating)
+        visible_ids = [rating["engine"]["engine_id"] for rating in ratings]
+        opponent_ids_by_engine: dict[str, list[int]] = {}
+        if visible_ids:
+            for row in connection.execute(
+                """
+                SELECT DISTINCT engine_id, opponent_engine_id
+                FROM rating_list_history
+                WHERE rating_list_id = ? AND engine_id = ANY(?) AND opponent_engine_id = ANY(?)
+                ORDER BY engine_id, opponent_engine_id
+                """,
+                (rating_list.id, visible_ids, visible_ids),
+            ):
+                opponent_ids_by_engine.setdefault(str(row["engine_id"]), []).append(
+                    int(row["opponent_engine_id"])
                 )
-        return _json(
+        response = _json(
             {
                 "rating_list": rating_list,
                 "rating_lists": rating_lists,
                 "ratings": ratings,
+                "represented_games": (sum(row.games_played for row in rows) + 1) // 2,
                 "filter_options": {
                     "opponent_ids_by_engine": opponent_ids_by_engine,
                 },
             }
         )
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.get("/api/engines")
     def public_engines(
