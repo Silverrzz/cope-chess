@@ -5,10 +5,8 @@ import discord
 
 
 ALERTS = {
-    "game_started": "Tournament game starts",
     "tournament_started": "Tournament starts",
     "gauntlet_hero_started": "Gauntlet hero starts",
-    "event_game_started": "Event game starts",
     "event_started": "Event starts",
     "rating_placed": "First ratings",
     "rating_updated": "Rating updates",
@@ -75,9 +73,6 @@ def notification_text(fact: dict, origin: str) -> str:
         tournament = fact["tournament_slug"] or fact["tournament_id"]
         url = f"{origin}/tournaments/{tournament}/standings"
         content = f"{engine} is included in {title}"
-    elif kind == "event_game_started":
-        url = game_url(fact, origin)
-        content = f"{engine} is playing in {title}"
     else:
         if engine:
             content = f"{engine} started a game in {title}"

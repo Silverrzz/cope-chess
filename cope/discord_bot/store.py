@@ -7,6 +7,21 @@ from cope.db import connect_database
 
 
 CATALOG_KEY = "CASE WHEN version_id = 0 THEN 'f:' || family_id ELSE 'v:' || version_id END"
+DELIVERABLE_MENTIONS = """
+    SELECT mention.discord_id, mention.fact_id,
+           CASE WHEN fact.kind = 'game_started' THEN 0 ELSE mention.version_id END AS version_id,
+           CASE WHEN fact.kind = 'game_started' THEN NULL ELSE mention.engine END AS engine
+    FROM eligible_mentions mention
+    JOIN facts fact ON fact.id = mention.fact_id
+    WHERE fact.kind NOT IN ('game_started', 'event_game_started')
+       OR (fact.kind = 'game_started' AND EXISTS (
+           SELECT 1 FROM subscribers subscriber
+           WHERE subscriber.discord_id = mention.discord_id AND NOT subscriber.paused
+             AND subscriber.all_tournament_games_since IS NOT NULL
+             AND GREATEST(fact.occurred_at, fact.recorded_at) >=
+                 GREATEST(subscriber.active_since, subscriber.all_tournament_games_since)
+       ))
+"""
 
 
 @dataclass(frozen=True)
@@ -39,13 +54,9 @@ class Store:
                 cursor.execute("SET LOCAL statement_timeout = '5s'")
                 yield cursor
 
-    def prepare_delivery(self) -> None:
+    def check_schema(self) -> None:
         with self.cursor() as cursor:
-            cursor.execute("SELECT 1 FROM eligible_mentions LIMIT 0")
-            cursor.execute("""
-                UPDATE subscribers SET all_tournament_games_since = NULL
-                WHERE all_tournament_games_since IS NOT NULL
-            """)
+            cursor.execute(f"SELECT 1 FROM ({DELIVERABLE_MENTIONS}) AS mentions LIMIT 0")
 
     def catalog_is_public(self) -> bool:
         with self.cursor() as cursor:
@@ -165,10 +176,8 @@ class Store:
         with self.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT paused FROM subscribers subscriber
-                WHERE discord_id = %s AND EXISTS (
-                    SELECT 1 FROM subscriptions WHERE discord_id = subscriber.discord_id
-                )
+                SELECT paused, all_tournament_games_since IS NOT NULL AS all_tournament_games
+                FROM subscribers WHERE discord_id = %s
                 """,
                 (str(user_id),),
             )
@@ -253,19 +262,32 @@ class Store:
     def remove_empty_subscriber(self, cursor, user_id: int) -> None:
         cursor.execute("""
             DELETE FROM subscribers subscriber
-            WHERE discord_id = %s AND NOT EXISTS (
+            WHERE discord_id = %s AND all_tournament_games_since IS NULL AND NOT EXISTS (
                 SELECT 1 FROM subscriptions WHERE discord_id = subscriber.discord_id
             )
         """, (str(user_id),))
 
+    def set_all_tournament_games(self, user_id: int, enabled: bool) -> dict | None:
+        with self.cursor() as cursor:
+            if enabled:
+                cursor.execute("""
+                    INSERT INTO subscribers (discord_id, all_tournament_games_since)
+                    VALUES (%s, clock_timestamp())
+                    ON CONFLICT (discord_id) DO UPDATE
+                    SET all_tournament_games_since = COALESCE(subscribers.all_tournament_games_since, EXCLUDED.all_tournament_games_since)
+                    RETURNING paused
+                """, (str(user_id),))
+                return cursor.fetchone()
+            cursor.execute(
+                "UPDATE subscribers SET all_tournament_games_since = NULL WHERE discord_id = %s",
+                (str(user_id),),
+            )
+            self.remove_empty_subscriber(cursor, user_id)
+            return None
+
     def pause(self, user_id: int) -> bool:
         with self.cursor() as cursor:
-            cursor.execute("""
-                UPDATE subscribers subscriber SET paused = true
-                WHERE discord_id = %s AND EXISTS (
-                    SELECT 1 FROM subscriptions WHERE discord_id = subscriber.discord_id
-                )
-            """, (str(user_id),))
+            cursor.execute("UPDATE subscribers SET paused = true WHERE discord_id = %s", (str(user_id),))
             return cursor.rowcount > 0
 
     def resume(self, user_id: int) -> None:
@@ -277,7 +299,7 @@ class Store:
 
     def project(self) -> None:
         with self.cursor() as cursor:
-            cursor.execute("""
+            cursor.execute(f"""
                 WITH pending AS MATERIALIZED (
                     SELECT id FROM facts
                     WHERE NOT projected AND occurred_at <= clock_timestamp() AND expires_at > clock_timestamp()
@@ -287,7 +309,7 @@ class Store:
                 ), queued AS (
                     INSERT INTO deliveries (discord_id, fact_id, version_id)
                     SELECT delivery.discord_id, pending.id, delivery.version_id
-                    FROM pending JOIN eligible_mentions delivery ON delivery.fact_id = pending.id
+                    FROM pending JOIN ({DELIVERABLE_MENTIONS}) delivery ON delivery.fact_id = pending.id
                     ON CONFLICT DO NOTHING
                 )
                 UPDATE facts SET projected = true FROM pending WHERE facts.id = pending.id
@@ -345,12 +367,12 @@ class Store:
 
     def eligible(self, batch: Batch, channel_id: int) -> dict | None:
         with self.cursor() as cursor:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT fact.*, matching.discord_ids, matching.engine FROM public_facts fact
                 JOIN LATERAL (
                     SELECT array_agg(eligible.discord_id ORDER BY eligible.discord_id) AS discord_ids,
                            min(eligible.engine) AS engine
-                    FROM eligible_mentions eligible
+                    FROM ({DELIVERABLE_MENTIONS}) eligible
                     JOIN deliveries delivery USING (discord_id, fact_id, version_id)
                     WHERE eligible.fact_id = fact.id AND delivery.claim_token = %s
                     HAVING count(*) > 0
