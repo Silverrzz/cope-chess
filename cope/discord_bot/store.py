@@ -39,9 +39,13 @@ class Store:
                 cursor.execute("SET LOCAL statement_timeout = '5s'")
                 yield cursor
 
-    def check_schema(self) -> None:
+    def prepare_delivery(self) -> None:
         with self.cursor() as cursor:
             cursor.execute("SELECT 1 FROM eligible_mentions LIMIT 0")
+            cursor.execute("""
+                UPDATE subscribers SET all_tournament_games_since = NULL
+                WHERE all_tournament_games_since IS NOT NULL
+            """)
 
     def catalog_is_public(self) -> bool:
         with self.cursor() as cursor:
@@ -161,8 +165,10 @@ class Store:
         with self.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT paused, all_tournament_games_since IS NOT NULL AS all_tournament_games
-                FROM subscribers WHERE discord_id = %s
+                SELECT paused FROM subscribers subscriber
+                WHERE discord_id = %s AND EXISTS (
+                    SELECT 1 FROM subscriptions WHERE discord_id = subscriber.discord_id
+                )
                 """,
                 (str(user_id),),
             )
@@ -247,32 +253,19 @@ class Store:
     def remove_empty_subscriber(self, cursor, user_id: int) -> None:
         cursor.execute("""
             DELETE FROM subscribers subscriber
-            WHERE discord_id = %s AND all_tournament_games_since IS NULL AND NOT EXISTS (
+            WHERE discord_id = %s AND NOT EXISTS (
                 SELECT 1 FROM subscriptions WHERE discord_id = subscriber.discord_id
             )
         """, (str(user_id),))
 
-    def set_all_tournament_games(self, user_id: int, enabled: bool) -> dict | None:
-        with self.cursor() as cursor:
-            if enabled:
-                cursor.execute("""
-                    INSERT INTO subscribers (discord_id, all_tournament_games_since)
-                    VALUES (%s, clock_timestamp())
-                    ON CONFLICT (discord_id) DO UPDATE
-                    SET all_tournament_games_since = COALESCE(subscribers.all_tournament_games_since, EXCLUDED.all_tournament_games_since)
-                    RETURNING paused
-                """, (str(user_id),))
-                return cursor.fetchone()
-            cursor.execute(
-                "UPDATE subscribers SET all_tournament_games_since = NULL WHERE discord_id = %s",
-                (str(user_id),),
-            )
-            self.remove_empty_subscriber(cursor, user_id)
-            return None
-
     def pause(self, user_id: int) -> bool:
         with self.cursor() as cursor:
-            cursor.execute("UPDATE subscribers SET paused = true WHERE discord_id = %s", (str(user_id),))
+            cursor.execute("""
+                UPDATE subscribers subscriber SET paused = true
+                WHERE discord_id = %s AND EXISTS (
+                    SELECT 1 FROM subscriptions WHERE discord_id = subscriber.discord_id
+                )
+            """, (str(user_id),))
             return cursor.rowcount > 0
 
     def resume(self, user_id: int) -> None:

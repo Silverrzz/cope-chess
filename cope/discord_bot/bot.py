@@ -186,20 +186,6 @@ class CopeCommands(app_commands.Group, name="cope", description="Follow engines 
     async def find_watch_engine(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         return await self.choices(self.bot.store.choices, current)
 
-    @app_commands.command(name="tournament-games", description="Toggle alerts for every Cope tournament game start")
-    @app_commands.describe(enabled="Receive alerts for all tournament games, across every engine")
-    async def tournament_games(self, interaction: discord.Interaction, enabled: bool) -> None:
-        await interaction.response.defer(ephemeral=True)
-        user_id = interaction.user.id
-        state = await asyncio.to_thread(self.bot.store.set_all_tournament_games, user_id, enabled)
-        if state is None:
-            message = "Alerts for every tournament game are off. Your engine follows still apply."
-        else:
-            message = f"Alerts for every tournament game are on in <#{self.bot.channel_id}>."
-            if state["paused"]:
-                message += " Run `/cope resume` to resume your alerts."
-        await interaction.edit_original_response(content=message)
-
     @app_commands.command(description="View your followed engines and notification settings")
     async def follows(self, interaction: discord.Interaction, page: app_commands.Range[int, 1, 10] = 1) -> None:
         await interaction.response.defer(ephemeral=True)
@@ -208,15 +194,13 @@ class CopeCommands(app_commands.Group, name="cope", description="Follow engines 
         state = await asyncio.to_thread(self.bot.store.subscriber, user_id)
         if not state:
             await interaction.edit_original_response(
-                content="Use `/cope follow` to follow an engine or `/cope tournament-games` to follow every tournament game.",
+                content="Use `/cope follow` to follow an engine.",
             )
             return
         status = "Paused" if state["paused"] else "Active"
         pages = max(1, (len(follows) + 4) // 5)
         page = min(page, pages)
         lines = [f"**Your follows** · {status} · Page {page}/{pages}"]
-        if state["all_tournament_games"]:
-            lines.append("**Every tournament game** · Use `/cope tournament-games` to change.")
         for row in follows[(page - 1) * 5:page * 5]:
             label = row["label"] or (
                 f'Engine #{row["family_id"]} / version #{row["version_id"]}'
@@ -251,7 +235,7 @@ class CopeCommands(app_commands.Group, name="cope", description="Follow engines 
         user_id = interaction.user.id
         state = await asyncio.to_thread(self.bot.store.subscriber, user_id)
         if not state:
-            message = "Use `/cope follow` or `/cope tournament-games` to set up alerts first."
+            message = "Use `/cope follow` to set up alerts first."
         elif not state["paused"]:
             message = "Your alerts are already active."
         else:
@@ -333,7 +317,7 @@ class CopeBot(discord.Client):
         )
 
     async def setup_hook(self) -> None:
-        await asyncio.to_thread(self.store.check_schema)
+        await asyncio.to_thread(self.store.prepare_delivery)
         try:
             channel = await self.fetch_channel(self.channel_id)
         except (discord.Forbidden, discord.NotFound) as error:
