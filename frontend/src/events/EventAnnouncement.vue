@@ -35,11 +35,11 @@ const competitors = computed(() => props.detail.cast.filter(member => member.par
       <div v-if="$slots.tools" class="event-announcement-tools"><slot name="tools" /></div>
       <div class="event-announcement-content">
         <div class="event-announcement-emblem"><slot name="art" /></div>
-        <header class="event-announcement-heading"><span class="event-announcement-kicker">Engine event</span><h1 id="event-announcement-title"><slot name="title">{{ event.title }}</slot></h1></header>
+        <header class="event-announcement-heading"><span class="event-announcement-kicker"><slot name="kicker">Engine event</slot></span><h1 id="event-announcement-title"><slot name="title">{{ event.title }}</slot></h1></header>
         <EventCountdown v-if="showCountdown" :remaining-ms="remaining" />
         <p v-else-if="waiting" class="event-announcement-waiting" role="status">{{ waiting }}</p>
         <div class="event-announcement-schedule">
-          <time :datetime="event.scheduled_start_at ?? undefined"><AppIcon name="clock" :size="15" />{{ schedule }}</time>
+          <time :datetime="event.scheduled_start_at ?? undefined"><AppIcon name="clock" :size="15" /><slot name="schedule">{{ schedule }}</slot></time>
           <EventCountdownMusic v-if="countdownMusic && showCountdown" :key="target" :target-ms="target" :clock-offset-ms="clockOffsetMs" :remaining-ms="remaining" />
         </div>
         <section class="event-announcement-competitors" :class="{ 'event-announcement-competitors--wide': $slots.competitors }" aria-labelledby="event-announcement-competitors-title">

@@ -40,6 +40,12 @@ const router = createRouter({
           meta: { title: "Events" },
         },
         {
+          path: "events/high-thread-cup-test",
+          name: "high-thread-cup-preview",
+          component: () => import("@/events/high-thread-cup/CupPage.vue"),
+          meta: { title: "High Thread Cup Test" },
+        },
+        {
           path: "events/:slug/arena",
           name: "event-arena",
           component: () => import("@/pages/public/EventPage.vue"),

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { RouterLink } from "vue-router";
+import { RouterLink, type RouteLocationRaw } from "vue-router";
 import AppIcon from "@/components/ui/AppIcon.vue";
 import type { EventSummary } from "@/types/events";
 import EventCountdown from "./EventCountdown.vue";
 
-const props = defineProps<{ summary: EventSummary; nowMs?: number | undefined }>();
+const props = defineProps<{ summary: EventSummary; nowMs?: number | undefined; destination?: RouteLocationRaw }>();
 const record = computed(() => props.summary.record);
 const remaining = computed(() => props.nowMs !== undefined && record.value.status === "scheduled"
   ? Date.parse(record.value.scheduled_start_at ?? "") - props.nowMs
@@ -29,7 +29,7 @@ const date = computed(() => {
 </script>
 
 <template>
-  <RouterLink class="event-archive-hero" :to="{ name: 'event', params: { slug: record.slug } }" :aria-label="`${completed ? 'View results for' : 'Open'} ${record.title}`">
+  <RouterLink class="event-archive-hero" :to="destination ?? { name: 'event', params: { slug: record.slug } }" :aria-label="`${completed ? 'View results for' : 'Open'} ${record.title}`">
     <slot name="backdrop" />
     <div class="event-hero-copy">
       <span class="event-hero-kicker"><AppIcon name="trophy" :size="16" />{{ status }}</span>

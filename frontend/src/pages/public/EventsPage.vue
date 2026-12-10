@@ -5,6 +5,7 @@ import { api } from "@/api/client";
 import ContentState from "@/components/public/ContentState.vue";
 import AppIcon from "@/components/ui/AppIcon.vue";
 import GenericArchiveHero from "@/events/GenericArchiveHero.vue";
+import CupHero from "@/events/high-thread-cup/CupHero.vue";
 import { eventComponents } from "@/events/registry";
 import type { EventSummary, PublicEventListResponse } from "@/types/events";
 
@@ -69,8 +70,9 @@ function eventComponent(event: EventSummary) {
         <component v-for="event in liveEvents" :is="eventComponent(event)" :key="event.record.id" :summary="event" :current="true" :now-ms="nowMs" />
       </section>
 
-      <section v-if="upcomingEvents.length" class="upcoming-section" aria-labelledby="upcoming-events-title">
+      <section class="upcoming-section" aria-labelledby="upcoming-events-title">
         <div class="section-heading section-header page-container"><h2 id="upcoming-events-title">Upcoming events</h2></div>
+        <CupHero :now-ms="nowMs" />
         <component v-for="event in upcomingEvents" :is="eventComponent(event)" :key="event.record.id" :summary="event" :current="true" :now-ms="nowMs" />
       </section>
 
