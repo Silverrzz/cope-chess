@@ -19,6 +19,7 @@ from cope.core.models import (
     HardwareInfo,
     OpeningLine,
     TournamentConfig,
+    TournamentFormat,
     WorkerResourceTelemetry,
     WorkerResources,
     worker_memory_capacity_mb,
@@ -1605,6 +1606,15 @@ def set_tournament_participants(
         raise ValueError("engine relay tournament anchors cannot be changed")
     config_data = tournament.config.model_dump(mode="json")
     config_data["participants"] = participants
+    if (
+        tournament.config.format == TournamentFormat.ROUND_ROBIN
+        and config_data["format_options"].get("games_per_engine") is not None
+        and participants != tournament.config.participants
+    ):
+        if participants[:-1] != tournament.config.participants:
+            raise ValueError("Exact-count round robins only support appending a participant.")
+        if config_data["format_options"].get("initial_participants") is None:
+            config_data["format_options"]["initial_participants"] = list(tournament.config.participants)
     if gauntlet_hero_engine_id is not None:
         config_data["format_options"] = {
             **config_data["format_options"],

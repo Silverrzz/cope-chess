@@ -7,6 +7,21 @@ from cope.db import connect_database
 
 
 CATALOG_KEY = "CASE WHEN version_id = 0 THEN 'f:' || family_id ELSE 'v:' || version_id END"
+DELIVERABLE_MENTIONS = """
+    SELECT mention.discord_id, mention.fact_id,
+           CASE WHEN fact.kind = 'game_started' THEN 0 ELSE mention.version_id END AS version_id,
+           CASE WHEN fact.kind = 'game_started' THEN NULL ELSE mention.engine END AS engine
+    FROM eligible_mentions mention
+    JOIN facts fact ON fact.id = mention.fact_id
+    WHERE fact.kind NOT IN ('game_started', 'event_game_started')
+       OR (fact.kind = 'game_started' AND EXISTS (
+           SELECT 1 FROM subscribers subscriber
+           WHERE subscriber.discord_id = mention.discord_id AND NOT subscriber.paused
+             AND subscriber.all_tournament_games_since IS NOT NULL
+             AND GREATEST(fact.occurred_at, fact.recorded_at) >=
+                 GREATEST(subscriber.active_since, subscriber.all_tournament_games_since)
+       ))
+"""
 
 
 @dataclass(frozen=True)
@@ -41,7 +56,7 @@ class Store:
 
     def check_schema(self) -> None:
         with self.cursor() as cursor:
-            cursor.execute("SELECT 1 FROM eligible_mentions LIMIT 0")
+            cursor.execute(f"SELECT 1 FROM ({DELIVERABLE_MENTIONS}) AS mentions LIMIT 0")
 
     def catalog_is_public(self) -> bool:
         with self.cursor() as cursor:
@@ -284,7 +299,7 @@ class Store:
 
     def project(self) -> None:
         with self.cursor() as cursor:
-            cursor.execute("""
+            cursor.execute(f"""
                 WITH pending AS MATERIALIZED (
                     SELECT id FROM facts
                     WHERE NOT projected AND occurred_at <= clock_timestamp() AND expires_at > clock_timestamp()
@@ -294,7 +309,7 @@ class Store:
                 ), queued AS (
                     INSERT INTO deliveries (discord_id, fact_id, version_id)
                     SELECT delivery.discord_id, pending.id, delivery.version_id
-                    FROM pending JOIN eligible_mentions delivery ON delivery.fact_id = pending.id
+                    FROM pending JOIN ({DELIVERABLE_MENTIONS}) delivery ON delivery.fact_id = pending.id
                     ON CONFLICT DO NOTHING
                 )
                 UPDATE facts SET projected = true FROM pending WHERE facts.id = pending.id
@@ -352,12 +367,12 @@ class Store:
 
     def eligible(self, batch: Batch, channel_id: int) -> dict | None:
         with self.cursor() as cursor:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT fact.*, matching.discord_ids, matching.engine FROM public_facts fact
                 JOIN LATERAL (
                     SELECT array_agg(eligible.discord_id ORDER BY eligible.discord_id) AS discord_ids,
                            min(eligible.engine) AS engine
-                    FROM eligible_mentions eligible
+                    FROM ({DELIVERABLE_MENTIONS}) eligible
                     JOIN deliveries delivery USING (discord_id, fact_id, version_id)
                     WHERE eligible.fact_id = fact.id AND delivery.claim_token = %s
                     HAVING count(*) > 0

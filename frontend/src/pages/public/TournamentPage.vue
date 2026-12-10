@@ -48,6 +48,7 @@ import type {
   MoveRecord,
   StreamEnvelope,
   TournamentDetailResponse,
+  TournamentRatingSummary,
 } from '@/components/public/types'
 
 type ViewerMode = 'focus' | 'cross'
@@ -136,6 +137,9 @@ const arenaElement = ref<HTMLElement | null>(null)
 const boardColumnElement = ref<HTMLElement | null>(null)
 
 let controller: AbortController | null = null
+let ratingController: AbortController | null = null
+let ratingTournamentId = ''
+let ratingRequestedAt = 0
 let eventSource: EventSource | null = null
 let streamKey = ''
 let refreshTimer: number | undefined
@@ -169,7 +173,7 @@ const activeTab = computed<TournamentTab>(() => {
 const schedulePage = computed(() => Math.min(10000000, Math.max(1, Math.floor(Number(queryValue(route.query.schedule_page)) || 1))))
 const requestedSchedulePage = computed(() => activeTab.value === 'games' ? schedulePage.value : undefined)
 const publishedRating = computed(() => data.value?.rating_summaries?.find((summary) => summary.rows.length))
-const eloHeading = computed(() => publishedRating.value ? 'Final Elo' : 'Provisional Elo')
+const eloHeading = computed(() => publishedRating.value ? 'Final Elo' : tournamentComplete.value ? 'Elo' : 'Provisional Elo')
 const eloUnavailable = computed(() => publishedRating.value
   ? 'No published rating from this tournament'
   : 'Available after completing games against rated opponents on a matching list')
@@ -412,6 +416,7 @@ onUpdated(() => {
 })
 
 onBeforeUnmount(() => {
+  ratingController?.abort()
   controller?.abort()
   window.clearTimeout(refreshTimer)
   if (arenaFitFrame !== undefined) window.cancelAnimationFrame(arenaFitFrame)
@@ -506,6 +511,7 @@ async function loadDetail(background: boolean, preferredGameId?: Identifier): Pr
         page: gamePage.value,
         result: gameResult.value,
         cross_table: viewerMode.value === 'cross' || undefined,
+        include_rating_summaries: false,
         schedule_page: requestedSchedulePage.value,
       },
       signal: request.signal,
@@ -513,6 +519,7 @@ async function loadDetail(background: boolean, preferredGameId?: Identifier): Pr
     if (request.signal.aborted) return
     if (!pinnedGameId && preferredGameId && response.viewer_locked) return loadDetail(background)
     applyDetail(response)
+    void loadRatingSummaries(response.tournament)
     loadError.value = ''
     if (!pendingGameNavigationId) connectStream()
   } catch (error) {
@@ -540,6 +547,9 @@ function applyDetail(response: TournamentDetailResponse): void {
   const followedLatest = selectedPly.value >= previousLength
   const existingMessages = data.value?.chat_messages || []
   response.chat_messages = mergeMessages(response.chat_messages || [], existingMessages)
+  if (data.value?.rating_summaries && sameId(data.value.tournament.id, response.tournament.id)) {
+    response.rating_summaries = data.value.rating_summaries
+  }
   data.value = response
   indexCrossTableGames(response.cross_table_games || [])
 
@@ -560,6 +570,33 @@ function applyDetail(response: TournamentDetailResponse): void {
   }
 
   updateManualFollowPause(response.viewer_game)
+}
+
+async function loadRatingSummaries(tournament: TournamentDetailResponse['tournament']): Promise<void> {
+  const id = String(tournament.id)
+  if (ratingTournamentId !== id) {
+    ratingController?.abort()
+    ratingController = null
+    ratingTournamentId = id
+    ratingRequestedAt = 0
+  }
+  if (!tournament.config?.rated || !['finished', 'aborted'].includes(tournament.status)
+    || ratingController || Date.now() - ratingRequestedAt < 30_000) return
+  const request = new AbortController()
+  ratingController = request
+  ratingRequestedAt = Date.now()
+  try {
+    const summaries = await api.get<TournamentRatingSummary[]>(`/api/tournaments/${encodeURIComponent(id)}/rating-summaries`, {
+      signal: request.signal,
+    })
+    if (!request.signal.aborted && data.value && tournamentId.value === id && sameId(data.value.tournament.id, id)) {
+      data.value.rating_summaries = summaries
+    }
+  } catch {
+    if (ratingController === request) ratingRequestedAt = 0
+  } finally {
+    if (ratingController === request) ratingController = null
+  }
 }
 
 const { viewerStreamUrl, syncViewerIdentity } = useViewerPresence()
@@ -598,7 +635,6 @@ function connectStream(): void {
   eventSource.addEventListener('chat.settings', handleChatSettings)
   eventSource.addEventListener('spectators.changed', handleSpectatorsChanged)
   eventSource.addEventListener('tournament.changed', scheduleSnapshotRefresh)
-  eventSource.addEventListener('tournament.live', scheduleSnapshotRefresh)
 }
 
 function closeStream(): void {
@@ -667,7 +703,8 @@ function applyCrossTableMove(payload: GameMoveEvent): void {
   if (!data.value || payload.game_id === undefined) return
   const games = data.value.cross_table_games || []
   const index = crossTableGameIndex.get(String(payload.game_id))
-  if (index === undefined || !payload.move || payload.move.ply !== payload.ply) {
+  if (index === undefined) return
+  if (!payload.move || payload.move.ply !== payload.ply) {
     scheduleSnapshotRefresh()
     return
   }
@@ -769,9 +806,12 @@ function handleSpectatorsChanged(event: Event): void {
 
 function applySnapshot(snapshot: LiveSnapshot): void {
   if (!data.value) return
-  if (requestedSchedulePage.value && (
-    snapshot.tournament?.status !== undefined && snapshot.tournament.status !== data.value.tournament.status
-    || snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.active_games, true)
+  if (snapshot.spectator_count !== undefined) data.value.spectator_count = snapshot.spectator_count
+  const status = snapshot.tournament?.status
+  const statusChanged = status !== undefined && status !== data.value.tournament.status
+  const completed = statusChanged && (status === 'finished' || status === 'aborted')
+  if (completed || requestedSchedulePage.value && (
+    statusChanged || snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.active_games, true)
     || snapshot.standings?.some((row, index) => row.played !== data.value?.standings?.[index]?.played
       || row.los_against_next !== data.value?.standings?.[index]?.los_against_next
       || !sameId(row.engine_id, data.value?.standings?.[index]?.engine_id))
@@ -786,13 +826,25 @@ function applySnapshot(snapshot: LiveSnapshot): void {
     if (snapshot.cross_table_games) {
       data.value.cross_table_games = snapshot.cross_table_games
       indexCrossTableGames(snapshot.cross_table_games)
-    } else if (snapshot.active_games && !sameGameSet(snapshot.active_games, data.value.cross_table_games || [])) {
-      scheduleSnapshotRefresh()
+    } else if (snapshot.active_games) {
+      const activeGames = new Map(snapshot.active_games.map((game) => [String(game.id), game]))
+      const boards = data.value.cross_table_games || []
+      const retained = boards.filter((board) => activeGames.has(String(board.id)))
+      for (const board of retained) {
+        board.status = activeGames.get(String(board.id))!.status
+      }
+      if (retained.length !== boards.length) {
+        data.value.cross_table_games = retained
+        indexCrossTableGames(retained)
+      }
+      if (retained.length !== activeGames.size) scheduleSnapshotRefresh()
     }
     if (snapshot.standings) data.value.standings = snapshot.standings
     return
   }
   const displayedGame = data.value.viewer_game
+  const activeGamesAvailable = !routeGameId.value && !isActiveGame(displayedGame)
+    && !data.value.active_games.length && Boolean(snapshot.active_games?.length)
   const selectedGameLeftActiveSet = Boolean(
     displayedGame
     && isActiveGame(displayedGame)
@@ -807,7 +859,8 @@ function applySnapshot(snapshot: LiveSnapshot): void {
   }
 
   const displayedGameUpdate = displayedGame
-    ? data.value.games.find((game) => sameId(game.id, displayedGame.id))
+    ? snapshot.active_games?.find((game) => sameId(game.id, displayedGame.id))
+      || data.value.games.find((game) => sameId(game.id, displayedGame.id))
     : undefined
   if (snapshot.game && sameId(snapshot.game.id, selectedGameId.value)) {
     data.value.viewer_game = { ...(data.value.viewer_game || {}), ...snapshot.game } as GameRecord
@@ -831,10 +884,8 @@ function applySnapshot(snapshot: LiveSnapshot): void {
   }
   if (snapshot.standings) data.value.standings = snapshot.standings
 
-  if (selectedGameLeftActiveSet) {
-    releaseManualFollowPause(displayedGame?.id)
-    scheduleSnapshotRefresh()
-  }
+  if (selectedGameLeftActiveSet) releaseManualFollowPause(displayedGame?.id)
+  if (selectedGameLeftActiveSet || activeGamesAvailable) scheduleSnapshotRefresh()
   reconcileFollowedGame()
 }
 

@@ -10,6 +10,7 @@ from cope.core.models import (
     KnockoutFormatOptions,
     RoundRobinFormatOptions,
     SwissFormatOptions,
+    TournamentConfig,
     TournamentFormat,
 )
 from cope.chat import announce_tournament_started
@@ -69,7 +70,7 @@ def add_running_tournament_participant(
     tournament_id: int,
     engine_id: int,
 ) -> LiveParticipantAddition:
-    tournament = _lock_live_roster_tournament(connection, tournament_id)
+    tournament = _lock_live_roster_tournament(connection, tournament_id, allow_exact_addition=True)
     if engine_id in tournament.config.participants:
         raise ValueError("engine is already participating in this tournament")
     participants = [*tournament.config.participants, engine_id]
@@ -137,6 +138,8 @@ def remove_running_tournament_participant(
 def _lock_live_roster_tournament(
     connection: sqlite3.Connection,
     tournament_id: int,
+    *,
+    allow_exact_addition: bool = False,
 ) -> TournamentRecord:
     tournament = lock_tournament(connection, tournament_id)
     if tournament is None:
@@ -148,7 +151,7 @@ def _lock_live_roster_tournament(
     if tournament.status not in {"running", "paused"}:
         raise ValueError("participants can only be changed while the tournament is running or paused")
     options = tournament.config.format_options
-    if isinstance(options, RoundRobinFormatOptions) and options.games_per_engine is not None:
+    if isinstance(options, RoundRobinFormatOptions) and options.games_per_engine is not None and not allow_exact_addition:
         raise ValueError("The roster of a round robin with an exact game count is fixed once it starts")
     if tournament.config.format not in {
         TournamentFormat.ROUND_ROBIN,
@@ -322,7 +325,7 @@ def generate_round_robin_games(
     round_pairings = _round_robin_pairings(participants)
     rounds_per_cycle = len(round_pairings)
     pair_counts = (
-        round_robin_pair_counts(participants, options.games_per_engine)
+        round_robin_pair_counts(participants, options.games_per_engine, options.initial_participants)
         if options.games_per_engine is not None else
         {tuple(sorted(pair)): options.cycles for pairs in round_pairings for pair in pairs}
     )
@@ -349,6 +352,79 @@ def generate_round_robin_games(
     return 2 * sum(pair_counts.values())
 
 
+def extend_round_robin_schedule(
+    connection: sqlite3.Connection,
+    tournament_id: int,
+    config: TournamentConfig,
+) -> int:
+    tournament = lock_tournament(connection, tournament_id)
+    if tournament is None or tournament.status not in {"running", "paused"}:
+        raise ValueError("Only running or paused round robins can be extended.")
+    options = config.format_options
+    if config.format != TournamentFormat.ROUND_ROBIN or not isinstance(options, RoundRobinFormatOptions):
+        raise ValueError("Only round robins support a live exact game count.")
+    if options.games_per_engine is None or options.initial_participants is not None:
+        raise ValueError("Choose an exact game count for every current participant.")
+    excluded = {"concurrency", "exclude_from_all_workers", "format_options"}
+    if config.model_dump(exclude=excluded) != tournament.config.model_dump(exclude=excluded):
+        raise ValueError("The participants and game settings must remain unchanged when extending the schedule.")
+    expected = round_robin_pair_counts(config.participants, options.games_per_engine)
+    existing = {}
+    for row in connection.execute(
+        """SELECT white_engine_id, black_engine_id, COUNT(*) AS count,
+                  SUM(CASE WHEN record_eligible = 0 THEN 1 ELSE 0 END) AS invalid
+           FROM games WHERE tournament_id = ? GROUP BY white_engine_id, black_engine_id""",
+        (tournament_id,),
+    ):
+        if row["invalid"]:
+            raise ValueError("Schedules containing invalidated games cannot be extended here.")
+        pair = (int(row["white_engine_id"]), int(row["black_engine_id"]))
+        if tuple(sorted(pair)) not in expected:
+            raise ValueError("The existing schedule contains a non-participant pairing.")
+        existing[pair] = int(row["count"])
+    missing = {}
+    for (white, black), target in expected.items():
+        count = existing.get((white, black), 0)
+        if count != existing.get((black, white), 0):
+            raise ValueError("Existing pairings must have equal games in both colours.")
+        if count > target:
+            raise ValueError("This target would remove existing games. Choose a larger game count.")
+        missing[white, black] = target - count
+    opening_ids = _opening_ids(connection, tournament, sum(missing.values()))
+    next_pair_index = {
+        int(row["round"]): int(row["next_pair_index"])
+        for row in connection.execute(
+            "SELECT round, MAX(pair_index) + 1 AS next_pair_index FROM games WHERE tournament_id = ? GROUP BY round",
+            (tournament_id,),
+        )
+    }
+    round_pairings = _round_robin_pairings(config.participants)
+
+    def scheduled_rows():
+        opening_offset = 0
+        for cycle in range(max(expected.values())):
+            for base_round, pairings in enumerate(round_pairings, start=1):
+                round_number = base_round + cycle * len(round_pairings)
+                for white, black in pairings:
+                    pair = tuple(sorted((white, black)))
+                    if not existing.get((white, black), 0) <= cycle < expected[pair]:
+                        continue
+                    pair_index = next_pair_index.get(round_number, 1)
+                    next_pair_index[round_number] = pair_index + 1
+                    opening = opening_ids[opening_offset % len(opening_ids)] if opening_ids else None
+                    opening_offset += 1
+                    yield tournament_id, round_number, pair_index, white, black, cycle * 2 + 1, opening
+                    yield tournament_id, round_number, pair_index, black, white, cycle * 2 + 2, opening
+
+    connection.copy_rows(
+        """COPY games (tournament_id, round, pair_index, white_engine_id, black_engine_id, game_number, opening_id)
+           FROM STDIN""",
+        scheduled_rows(),
+    )
+    connection.execute("UPDATE tournaments SET config = ? WHERE id = ?", (config.model_dump_json(), tournament_id))
+    return 2 * sum(missing.values())
+
+
 def _generate_round_robin_participant_games(
     connection: sqlite3.Connection,
     tournament: TournamentRecord,
@@ -359,45 +435,47 @@ def _generate_round_robin_participant_games(
         raise ValueError("round robin tournament has invalid format options")
     round_pairings = _round_robin_pairings(tournament.config.participants)
     rounds_per_cycle = len(round_pairings)
-    opponent_count = len(tournament.config.participants) - 1
-    opening_ids = _opening_ids(connection, tournament, options.cycles * opponent_count)
-    next_pair_index: dict[int, int] = {}
-    for game in list_games(connection, tournament.id):
-        next_pair_index[game.round] = max(
-            next_pair_index.get(game.round, 1),
-            game.pair_index + 1,
+    pair_counts = (
+        {
+            pair: count for pair, count in round_robin_pair_counts(
+                tournament.config.participants, options.games_per_engine, options.initial_participants,
+            ).items() if engine_id in pair
+        }
+        if options.games_per_engine is not None else
+        {tuple(sorted((engine_id, opponent))): options.cycles
+         for opponent in tournament.config.participants if opponent != engine_id}
+    )
+    opening_ids = _opening_ids(connection, tournament, sum(pair_counts.values()))
+    next_pair_index = {
+        int(row["round"]): int(row["next_pair_index"])
+        for row in connection.execute(
+            "SELECT round, MAX(pair_index) + 1 AS next_pair_index FROM games WHERE tournament_id = ? GROUP BY round",
+            (tournament.id,),
         )
-    created_games = 0
-    opening_offset = 0
-    for cycle_index in range(options.cycles):
-        for base_round, pairings in enumerate(round_pairings, start=1):
-            pairing = next(
-                (item for item in pairings if engine_id in item),
-                None,
-            )
-            if pairing is None:
-                continue
-            round_number = base_round + cycle_index * rounds_per_cycle
-            pair_index = next_pair_index.get(round_number, 1)
-            next_pair_index[round_number] = pair_index + 1
-            for leg_index in range(2):
-                white_engine_id, black_engine_id = pairing
-                if leg_index == 1:
-                    white_engine_id, black_engine_id = black_engine_id, white_engine_id
-                _create_scheduled_game(
-                    connection,
-                    tournament,
-                    round_number=round_number,
-                    pair_index=pair_index,
-                    white_engine_id=white_engine_id,
-                    black_engine_id=black_engine_id,
-                    game_number=cycle_index * 2 + leg_index + 1,
-                    opening_offset=opening_offset,
-                    opening_ids=opening_ids,
-                )
-                created_games += 1
-            opening_offset += 1
-    return created_games
+    }
+
+    def scheduled_rows():
+        opening_offset = 0
+        for cycle_index in range(max(pair_counts.values())):
+            for base_round, pairings in enumerate(round_pairings, start=1):
+                pairing = next((item for item in pairings if engine_id in item), None)
+                if pairing is None or cycle_index >= pair_counts[tuple(sorted(pairing))]:
+                    continue
+                round_number = base_round + cycle_index * rounds_per_cycle
+                pair_index = next_pair_index.get(round_number, 1)
+                next_pair_index[round_number] = pair_index + 1
+                opening = opening_ids[opening_offset % len(opening_ids)] if opening_ids else None
+                opening_offset += 1
+                white, black = pairing
+                yield tournament.id, round_number, pair_index, white, black, cycle_index * 2 + 1, opening
+                yield tournament.id, round_number, pair_index, black, white, cycle_index * 2 + 2, opening
+
+    connection.copy_rows(
+        """COPY games (tournament_id, round, pair_index, white_engine_id, black_engine_id, game_number, opening_id)
+           FROM STDIN""",
+        scheduled_rows(),
+    )
+    return 2 * sum(pair_counts.values())
 
 
 def generate_gauntlet_games(

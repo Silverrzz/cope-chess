@@ -5,6 +5,33 @@ from cope.db.events import list_event_tournament_links
 from cope.db.repo import ENGINE_VERSION_ORDER
 
 
+def tournament_public_url(connection, token: str) -> dict[str, int | str] | None:
+    if token.isascii() and token.isdecimal():
+        if len(token) > 19 or int(token) > 2**63 - 1:
+            return None
+        predicate = "requested.resource_id = ? AND requested.canonical"
+        value: int | str = int(token)
+    else:
+        predicate = "requested.slug = ?"
+        value = token
+    row = connection.execute(
+        f"""
+        SELECT tournament.id, canonical.slug
+        FROM public_slugs requested
+        JOIN public_slugs canonical
+          ON canonical.kind = requested.kind AND canonical.scope_id = requested.scope_id
+         AND canonical.resource_id = requested.resource_id AND canonical.canonical
+        JOIN tournaments tournament ON tournament.id = requested.resource_id
+        WHERE requested.kind = 'tournament' AND requested.scope_id = 0
+          AND tournament.status <> 'draft' AND {predicate}
+        """,
+        (value,),
+    ).fetchone()
+    if row is None or list_event_tournament_links(connection, tournament_id=row["id"]):
+        return None
+    return {"id": int(row["id"]), "path": f"/tournaments/{row['slug']}"}
+
+
 def public_url_catalog(connection):
     slugs = {}
     aliases = []
@@ -81,14 +108,18 @@ def public_redirect(connection, path, query):
         return normalized + (f"?{query}" if query else "") if normalized != path else None
     if section == "tournaments" and suffix and not re.fullmatch(r"/(?:standings|games(?:/[1-9][0-9]*)?|settings)", suffix):
         return None
-    catalog = public_url_catalog(connection)
     if section == "ratings" and not token:
         token = values["rating_list_id"]
-    if token.isascii() and token.isdecimal() and len(token) <= 19 and (section != "engines" or not suffix):
-        canonical = catalog["versions" if section == "engines" else section].get(int(token))
+    if section == "tournaments":
+        entry = tournament_public_url(connection, token)
+        canonical = entry["path"] if entry else None
     else:
-        lookup = normalized if section == "engines" else f"/{section}/{token}"
-        canonical = catalog["paths"].get(lookup, {}).get("path")
+        catalog = public_url_catalog(connection)
+        if token.isascii() and token.isdecimal() and len(token) <= 19 and (section != "engines" or not suffix):
+            canonical = catalog["versions" if section == "engines" else section].get(int(token))
+        else:
+            lookup = normalized if section == "engines" else f"/{section}/{token}"
+            canonical = catalog["paths"].get(lookup, {}).get("path")
     if canonical is None:
         return None
     removed = set()

@@ -136,7 +136,9 @@ class CopeCommands(app_commands.Group, name="cope", description="Follow engines 
             row for row in subscriptions
             if (row["family_id"], row["version_id"]) == (target.family_id, target.version_id)
         ), None)
-        kinds = current["kinds"] if current else DEFAULT_ALERTS
+        kinds = [kind for kind in current["kinds"] if kind in ALERTS] if current else []
+        if not kinds:
+            kinds = DEFAULT_ALERTS
         list_id = current["rating_list_id"] if current else None
         list_label = (current["rating_list"] or f'List #{list_id}') if list_id is not None else "All rating lists"
         if rating_list == "all":
@@ -223,7 +225,7 @@ class CopeCommands(app_commands.Group, name="cope", description="Follow engines 
                 if row["version_id"] else f'Engine #{row["family_id"]}'
             )
             ratings = f' · {safe(row["rating_list"], 45)}' if row["rating_list"] else ""
-            alerts = ", ".join(ALERTS[kind] for kind in row["kinds"])
+            alerts = ", ".join(ALERTS[kind] for kind in row["kinds"] if kind in ALERTS) or "No active alerts"
             scope = "" if row["version_id"] else " · All versions"
             lines.append(f'**{safe(label, 55)}**{scope}\n{alerts}{ratings}')
         lines.append("Edit with `/cope follow` or remove with `/cope unfollow`.")

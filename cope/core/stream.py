@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from functools import cached_property
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -35,6 +36,11 @@ class StreamEnvelope(StrictModel):
     source: str = Field(min_length=1, max_length=80)
     sent_at: str = Field(min_length=1, max_length=40)
     data: dict[str, Any] = Field(default_factory=dict)
+
+    @cached_property
+    def sse_text(self) -> str:
+        payload = json.dumps(self.model_dump(mode="json"), separators=(",", ":"))
+        return f"id: {self.id}\nevent: {self.type}\ndata: {payload}\n\n"
 
 
 def make_stream_event(
@@ -80,8 +86,7 @@ def decode_stream_event(payload: str | bytes | bytearray) -> StreamEnvelope:
 
 
 def sse_stream_event(event: StreamEnvelope) -> str:
-    payload = json.dumps(event.model_dump(mode="json"), separators=(",", ":"))
-    return f"id: {event.id}\nevent: {event.type}\ndata: {payload}\n\n"
+    return event.sse_text
 
 
 def clamp_uci_info_line(line: str) -> str:

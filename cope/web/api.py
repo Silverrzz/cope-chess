@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -216,11 +217,11 @@ from cope.ratings import (
 )
 from cope.runner.scheduler import (
     add_running_tournament_participant,
+    extend_round_robin_schedule,
     materialize_tournament_schedule,
     remove_running_tournament_participant,
     start_tournament,
 )
-from cope.tournament.estimates import TournamentEstimator
 
 
 def _current_bootstrap_admin(request, connection, *, exclusive=False):
@@ -292,6 +293,7 @@ async def _store_engine_artifact_upload(
     *,
     build_hash: str,
     expected_sha256: str | None = None,
+    revalidate: Callable[[], None],
 ):
     maximum = int(
         os.environ.get("COPE_ENGINE_ARTIFACT_MAX_BYTES", str(1024 * 1024 * 1024))
@@ -299,6 +301,7 @@ async def _store_engine_artifact_upload(
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > maximum:
         raise HTTPException(status_code=413, detail="Engine artifact is too large.")
+    connection.commit()
     root = _engine_artifact_root()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = root / f".upload-{uuid.uuid4().hex}"
@@ -332,7 +335,15 @@ async def _store_engine_artifact_upload(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         destination = _engine_artifact_path(artifact_sha256)
         try:
+            stored_matches = (
+                destination.stat().st_size == size
+                and await asyncio.to_thread(sha256_file, destination) == artifact_sha256
+            )
+        except FileNotFoundError:
+            stored_matches = False
+        try:
             connection.execute("BEGIN IMMEDIATE")
+            revalidate()
             artifact = register_engine_artifact(
                 connection,
                 build_hash=build_hash,
@@ -343,11 +354,7 @@ async def _store_engine_artifact_upload(
                 platform=ARTIFACT_PLATFORM,
                 storage_key=artifact_sha256,
             )
-            if destination.exists():
-                stored_sha256 = await asyncio.to_thread(sha256_file, destination)
-                if destination.stat().st_size != size or stored_sha256 != artifact_sha256:
-                    os.replace(temporary, destination)
-            else:
+            if not stored_matches or not destination.is_file():
                 os.replace(temporary, destination)
             destination.chmod(0o600)
             connection.commit()
@@ -1112,11 +1119,20 @@ class ViewerIdentityPayload(BaseModel):
 
 def register_api_routes(app: FastAPI) -> None:
     from cope.web import app as web_app
-    from cope.web.public_urls import public_url_catalog, rename_public_slug
+    from cope.web.public_urls import public_url_catalog, rename_public_slug, tournament_public_url
 
     @app.get("/api/public-urls")
     def public_urls(connection: sqlite3.Connection = Depends(web_app._database)):
         return _json(public_url_catalog(connection))
+
+    @app.get("/api/public-urls/tournaments/{token}")
+    def public_tournament_url(
+        token: str, connection: sqlite3.Connection = Depends(web_app._database)
+    ):
+        entry = tournament_public_url(connection, token)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Tournament not found.")
+        return _json(entry)
 
     @app.put("/api/admin/public-urls/{kind}/{resource_id}")
     def admin_rename_public_slug(
@@ -1415,17 +1431,21 @@ def register_api_routes(app: FastAPI) -> None:
         if re.fullmatch(r"[0-9a-f]{64}", build_hash) is None:
             raise HTTPException(status_code=422, detail="Build hash is invalid.")
         credential = _bearer_credential(request)
-        benchmarker = get_benchmarker_by_session_id(connection, credential) if credential else None
-        if benchmarker is None or benchmarker.status != "busy":
-            raise HTTPException(status_code=401, detail="A busy benchmarker session is required.")
-        running = connection.execute(
-            """SELECT 1 FROM benchmark_jobs
-               WHERE benchmarker_id = ? AND build_hash = ? AND status = 'running'
-               LIMIT 1""",
-            (benchmarker.id, build_hash),
-        ).fetchone()
-        if running is None:
-            raise HTTPException(status_code=409, detail="No matching benchmark job is running.")
+
+        def require_running_benchmark() -> None:
+            benchmarker = get_benchmarker_by_session_id(connection, credential) if credential else None
+            if benchmarker is None or benchmarker.status != "busy":
+                raise HTTPException(status_code=401, detail="A busy benchmarker session is required.")
+            running = connection.execute(
+                """SELECT 1 FROM benchmark_jobs
+                   WHERE benchmarker_id = ? AND build_hash = ? AND status = 'running'
+                   LIMIT 1""",
+                (benchmarker.id, build_hash),
+            ).fetchone()
+            if running is None:
+                raise HTTPException(status_code=409, detail="No matching benchmark job is running.")
+
+        require_running_benchmark()
         expected_sha256 = request.headers.get("x-cope-artifact-sha256", "")
         if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
             raise HTTPException(status_code=422, detail="Artifact SHA-256 header is invalid.")
@@ -1434,6 +1454,7 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             build_hash=build_hash,
             expected_sha256=expected_sha256,
+            revalidate=require_running_benchmark,
         )
         return _json({"artifact": _engine_artifact_spec(artifact)})
 
@@ -1478,6 +1499,7 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             engines,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )
         for item in running_tournaments:
             summary = item["tournament"]
@@ -1512,7 +1534,6 @@ def register_api_routes(app: FastAPI) -> None:
         connection: sqlite3.Connection = Depends(web_app._database),
     ):
         engines = web_app._engine_names(connection)
-        estimator = TournamentEstimator(connection)
         event_tournament_ids = web_app._event_linked_tournament_ids(connection)
         available_tournaments = tuple(
             tournament
@@ -1529,10 +1550,9 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             tournaments,
             engines,
-            estimator=estimator,
             include_completed_estimates=False,
-            include_active_estimates=False,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )
         for item in items:
             item["spectator_count"] = request.app.state.stream_hub.tournament_spectator_count(
@@ -1557,6 +1577,19 @@ def register_api_routes(app: FastAPI) -> None:
     register_event_routes(app)
 
 
+    @app.get("/api/tournaments/{tournament_id}/rating-summaries")
+    def public_tournament_rating_summaries(
+        tournament_id: int,
+        request: Request,
+        connection: sqlite3.Connection = Depends(web_app._database),
+    ):
+        tournament = _require_tournament(connection, tournament_id)
+        if tournament.status == "draft" or web_app._is_event_tournament(connection, tournament_id):
+            raise HTTPException(status_code=404, detail="Tournament not found.")
+        if not tournament.config.rated or tournament.status not in {"finished", "aborted"}:
+            return _json([])
+        return _json(request.app.state.tournament_rating_summary_cache.get(connection, tournament_id))
+
     @app.get("/api/events/{slug}/tournaments/{tournament_id}")
     @app.get("/api/tournaments/{tournament_id}")
     def public_tournament(
@@ -1566,6 +1599,7 @@ def register_api_routes(app: FastAPI) -> None:
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=100, ge=25, le=200),
         cross_table: bool = Query(default=False),
+        include_rating_summaries: bool = True,
         schedule_page: int | None = Query(default=None, ge=1, le=10000000),
         result: Literal["draw", "decisive", "white-win", "black-win"] | None = Query(default=None),
         connection: sqlite3.Connection = Depends(web_app._database),
@@ -1591,6 +1625,7 @@ def register_api_routes(app: FastAPI) -> None:
             (tournament,),
             engines,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )[0]
         result_types = (result,) if result else None
         total_games = count_games(connection, tournament.id, status="finished", result_types=result_types)
@@ -1708,8 +1743,8 @@ def register_api_routes(app: FastAPI) -> None:
                     engines,
                 ),
                 "rating_summaries": (
-                    web_app._tournament_rating_summaries(connection, tournament.id)
-                    if tournament.config.rated and tournament.status in {"finished", "aborted"}
+                    request.app.state.tournament_rating_summary_cache.get(connection, tournament.id)
+                    if include_rating_summaries and tournament.config.rated and tournament.status in {"finished", "aborted"}
                     else []
                 ),
                 "settings": _settings_rows(web_app._settings_view(connection, tournament)),
@@ -1748,57 +1783,63 @@ def register_api_routes(app: FastAPI) -> None:
             (item for item in rating_lists if item.id == selected_id),
             rating_lists[0] if rating_lists else None,
         )
-        opponent_ids_by_engine: dict[str, list[int]] = {}
-        if rating_list is not None:
-            for row in connection.execute(
-                """
-                SELECT DISTINCT engine_id, opponent_engine_id
-                FROM rating_list_history
-                WHERE rating_list_id = ?
-                ORDER BY engine_id, opponent_engine_id
-                """,
-                (rating_list.id,),
-            ):
-                opponent_ids_by_engine.setdefault(str(row["engine_id"]), []).append(
-                    int(row["opponent_engine_id"])
-                )
         rows = list_rating_rows(connection, rating_list.id) if rating_list else []
-        ratings = jsonable_encoder(rows)
+        ratings = []
         if rows:
             tags = engine_version_tags.tags_by_version(connection)
             hidden = {row["id"] for row in connection.execute(
                 "SELECT id FROM engine_versions WHERE public_hidden AND id = ANY(?)",
                 ([row.engine.engine_id for row in rows],),
             )}
-            for rating in ratings:
+            list_slugs = {row["slug"] for row in connection.execute(
+                "SELECT slug FROM public_slugs WHERE kind = 'rating' AND scope_id = 0 AND resource_id = ?",
+                (rating_list.id,),
+            )}
+            for rating in jsonable_encoder(rows):
                 engine = rating["engine"]
                 version_id = engine["engine_id"]
                 version_tags = tags.get(version_id, [])
-                engine["tags"] = version_tags
-                engine["public_hidden"] = version_id in hidden or (
+                if version_id in hidden or (
                     engine["name"] == "Caissa"
                     and (
-                        rating_list.name == "Top-Class Global Blitz"
+                        "top-class-global-blitz" in list_slugs
                         or (
-                            rating_list.name in {
-                                "All-Round Bullet",
-                                "All-Round Rapid",
-                                "8CPU Top-Class Classical",
-                            }
+                            bool(list_slugs & {"all-round-bullet", "all-round-rapid", "8cpu-top-class-classical"})
                             and any(tag["name"] == "Contains LLM" for tag in version_tags)
                         )
                     )
+                ):
+                    continue
+                engine["tags"] = version_tags
+                ratings.append(rating)
+        visible_ids = [rating["engine"]["engine_id"] for rating in ratings]
+        opponent_ids_by_engine: dict[str, list[int]] = {}
+        if visible_ids:
+            for row in connection.execute(
+                """
+                SELECT DISTINCT engine_id, opponent_engine_id
+                FROM rating_list_history
+                WHERE rating_list_id = ? AND engine_id = ANY(?) AND opponent_engine_id = ANY(?)
+                ORDER BY engine_id, opponent_engine_id
+                """,
+                (rating_list.id, visible_ids, visible_ids),
+            ):
+                opponent_ids_by_engine.setdefault(str(row["engine_id"]), []).append(
+                    int(row["opponent_engine_id"])
                 )
-        return _json(
+        response = _json(
             {
                 "rating_list": rating_list,
                 "rating_lists": rating_lists,
                 "ratings": ratings,
+                "represented_games": (sum(row.games_played for row in rows) + 1) // 2,
                 "filter_options": {
                     "opponent_ids_by_engine": opponent_ids_by_engine,
                 },
             }
         )
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.get("/api/engines")
     def public_engines(
@@ -2516,7 +2557,6 @@ def register_api_routes(app: FastAPI) -> None:
         connection: sqlite3.Connection = Depends(web_app._database),
     ):
         engines = web_app._engine_names(connection)
-        estimator = TournamentEstimator(connection)
         event_tournament_ids = web_app._puzzle_gauntlet_tournament_ids(connection)
         available_tournaments = tuple(
             tournament
@@ -2532,10 +2572,9 @@ def register_api_routes(app: FastAPI) -> None:
             connection,
             tournaments,
             engines,
-            estimator=estimator,
             include_completed_estimates=False,
-            include_active_estimates=False,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )
         return _json(
             {
@@ -2682,6 +2721,7 @@ def register_api_routes(app: FastAPI) -> None:
             (tournament,),
             engines,
             estimate_cache=request.app.state.tournament_estimate_cache,
+            counts_cache=request.app.state.tournament_counts_cache,
         )[0]
         total_games = count_games(
             connection,
@@ -2752,6 +2792,7 @@ def register_api_routes(app: FastAPI) -> None:
             )
         try:
             name_changed = payload.name != tournament.name
+            scheduled_games = 0
             if tournament.status in {"running", "paused"}:
                 unchanged_config = payload.config.model_dump(
                     mode="json",
@@ -2762,10 +2803,8 @@ def register_api_routes(app: FastAPI) -> None:
                     exclude={"concurrency", "exclude_from_all_workers"},
                 )
                 if unchanged_config != current_config:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Only the name, game concurrency and worker exclusion can be changed while a tournament is running or paused.",
-                    )
+                    _ensure_tournament_games_mutable(connection, tournament_id)
+                    scheduled_games = extend_round_robin_schedule(connection, tournament_id, payload.config)
                 update_tournament_name(connection, tournament_id, payload.name)
                 set_tournament_concurrency(
                     connection,
@@ -2815,7 +2854,9 @@ def register_api_routes(app: FastAPI) -> None:
                 message = "Tournament concurrency updated."
         else:
             message = "Tournament updated."
-        return _json({"id": tournament_id, "message": message})
+        if scheduled_games:
+            message = f"Tournament updated and {scheduled_games} additional games scheduled."
+        return _json({"id": tournament_id, "message": message, "scheduled_games": scheduled_games})
 
     @app.put("/api/admin/tournaments/{tournament_id}/name")
     def admin_tournament_name(
@@ -4088,10 +4129,17 @@ def register_api_routes(app: FastAPI) -> None:
                 status_code=409,
                 detail="The selected Dockerfile changed in data/engines. Save the version before uploading an artifact.",
             )
+
+        def require_current_build() -> None:
+            current = get_engine_version_record(connection, version_id)
+            if current is None or current.build_hash != version.build_hash or current.distribution != "managed":
+                raise HTTPException(status_code=409, detail="The engine build changed during the upload.")
+
         artifact = await _store_engine_artifact_upload(
             request,
             connection,
             build_hash=version.build_hash,
+            revalidate=require_current_build,
         )
         _publish_admin_change(web_app, request)
         return _json({
@@ -5050,9 +5098,6 @@ def _live_tournament_roster_payload(
         reason = "Live roster changes are available while the tournament is running or paused."
     elif not supported:
         reason = "Swiss pairings and knockout brackets are fixed after the tournament starts."
-    elif getattr(tournament.config.format_options, "games_per_engine", None) is not None:
-        editable = False
-        reason = "This tournament uses a fixed roster."
     else:
         reason = ""
     participant_ids = set(tournament.config.participants)
@@ -5108,6 +5153,7 @@ def _live_tournament_roster_payload(
     format_options = tournament.config.format_options.model_dump(mode="json")
     return {
         "editable": editable,
+        "removable": editable and getattr(tournament.config.format_options, "games_per_engine", None) is None,
         "reason": reason,
         "available_engines": available_engines,
         "participants": [

@@ -70,7 +70,6 @@ from cope.db import (
     list_engine_records,
     list_engines,
     list_games,
-    list_games_for_tournaments,
     list_events,
     list_moves,
     list_tournaments,
@@ -113,10 +112,11 @@ from cope.domains.tools.catalogue import describe_job
 from cope.events.registry import event_arena_is_public as _event_arena_is_public
 from cope.web.forms import form_value
 from cope.web.estimate_cache import TournamentEstimateCache
-from cope.web.public_urls import public_redirect, public_url_catalog
+from cope.web.public_urls import public_redirect, tournament_public_url
+from cope.web.tournament_counts import TournamentCountsCache
 from cope.web.tournament_los import tournament_los
 from cope.version import app_version
-from cope.tournament.estimates import TournamentEstimate, TournamentEstimator, completed_tournament_estimate
+from cope.tournament.estimates import TournamentEstimate, completed_tournament_estimate
 
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -147,6 +147,10 @@ TOURNAMENT_ACTIONS: dict[str, dict[str, str]] = {
 }
 CONNECTED_WORKER_STATUSES = {"connected", "downloading", "ready", "busy"}
 WORKER_RECENT_SECONDS = 60
+GAME_STREAM_EVENT_TYPES = frozenset({"game.move", "engine.info", "clock.sync"})
+SPECTATOR_MIN_CONNECTION_S = 2.0
+SPECTATOR_RECONNECT_GRACE_S = 5.0
+SPECTATOR_UPDATE_INTERVAL_S = 2.0
 
 
 class StreamBacklogExceeded(RuntimeError):
@@ -160,14 +164,17 @@ class StreamSubscription:
         *,
         max_queue: int,
         excluded_types: frozenset[str] = frozenset(),
+        game_id: int | None = None,
     ) -> None:
         self.topics = topics
         self.queue: asyncio.Queue[StreamEnvelope | None] = asyncio.Queue(maxsize=max_queue)
         self.closed = False
         self.excluded_types = excluded_types
+        self.game_id = game_id
         self.viewer_id = ""
         self.viewer_name = ""
         self.viewer_previous_name = ""
+        self.connected_at = time.monotonic()
 
     def enqueue(self, event: StreamEnvelope) -> None:
         if self.closed or event.type in self.excluded_types:
@@ -199,6 +206,8 @@ class StreamHub:
         self._seq_by_topic: dict[str, int] = {}
         self._subscribers: dict[str, set[StreamSubscription]] = {}
         self._non_spectator_subscriptions: set[StreamSubscription] = set()
+        self._recent_spectators: dict[str, dict[str, float]] = {}
+        self._published_spectator_counts: dict[str, int] = {}
         self._internal_clients: set[asyncio.Queue[StreamEnvelope | None]] = set()
         self._tournament_live: dict[int, dict[int, dict[str, Any]]] = {}
         self._event_tournaments: dict[int, set[int]] = {}
@@ -219,6 +228,7 @@ class StreamHub:
         spectator: bool = True,
         excluded_types: frozenset[str] | None = None,
         viewer_id: str = "",
+        game_id: int | None = None,
     ) -> StreamSubscription:
         with self._lock:
             count = sum(len(items) for items in self._subscribers.values())
@@ -228,6 +238,7 @@ class StreamHub:
                 tuple(topics),
                 max_queue=self._max_queue,
                 excluded_types=excluded_types or frozenset(),
+                game_id=game_id,
             )
             subscription.viewer_id = viewer_id[:64]
             for topic in topics:
@@ -239,26 +250,46 @@ class StreamHub:
     def unsubscribe(self, subscription: StreamSubscription) -> None:
         with self._lock:
             subscription.closed = True
+            now = time.monotonic()
+            retain_presence = (
+                subscription not in self._non_spectator_subscriptions
+                and bool(subscription.viewer_id)
+                and now - subscription.connected_at >= SPECTATOR_MIN_CONNECTION_S
+            )
             self._non_spectator_subscriptions.discard(subscription)
             for topic in subscription.topics:
                 subscribers = self._subscribers.get(topic)
-                if subscribers is None:
+                if subscribers is None or subscription not in subscribers:
                     continue
+                if retain_presence and topic.startswith(("tournament.", "event.")):
+                    self._recent_spectators.setdefault(topic, {})[subscription.viewer_id] = (
+                        now + SPECTATOR_RECONNECT_GRACE_S
+                    )
                 subscribers.discard(subscription)
                 if not subscribers:
                     self._subscribers.pop(topic, None)
 
     def tournament_spectator_count(self, tournament_id: int) -> int:
         with self._lock:
-            return len(self._tournament_spectators(tournament_id))
+            return self._spectator_count(self._tournament_spectator_topics(tournament_id), time.monotonic())
 
-    def _tournament_spectators(self, tournament_id: int) -> set[StreamSubscription]:
-        subscriptions = self._spectator_subscribers(f"tournament.{tournament_id}")
+    def has_tournament_subscribers(self, tournament_id: int) -> bool:
+        with self._lock:
+            return bool(self._subscribers.get(f"tournament.{tournament_id}")) or any(
+                self._subscribers.get(f"event.{event_id}")
+                for event_id in self._tournament_events.get(tournament_id, ())
+            )
+
+    def _tournament_spectator_topics(self, tournament_id: int) -> set[str]:
+        topics = {f"tournament.{tournament_id}"}
         for event_id in self._tournament_events.get(tournament_id, ()):
-            subscriptions.update(self._spectator_subscribers(f"event.{event_id}"))
-            for linked_tournament_id in self._event_tournaments.get(event_id, ()):
-                subscriptions.update(self._spectator_subscribers(f"tournament.{linked_tournament_id}"))
-        return subscriptions
+            topics.update(self._event_spectator_topics(event_id))
+        return topics
+
+    def _event_spectator_topics(self, event_id: int) -> set[str]:
+        return {f"event.{event_id}"} | {
+            f"tournament.{tournament_id}" for tournament_id in self._event_tournaments.get(event_id, ())
+        }
 
     def update_viewer_identity(self, viewer_id: str, name: str, previous_name: str) -> None:
         with self._lock:
@@ -271,7 +302,9 @@ class StreamHub:
     def tournament_viewers(self, tournament_id: int) -> list[dict[str, Any]]:
         with self._lock:
             viewers: dict[str, dict[str, Any]] = {}
-            for subscription in self._tournament_spectators(tournament_id):
+            for subscription in set().union(*(
+                self._spectator_subscribers(topic) for topic in self._tournament_spectator_topics(tournament_id)
+            )):
                 key = subscription.viewer_id or str(id(subscription))
                 name = subscription.viewer_name or subscription.viewer_previous_name
                 source = "current" if subscription.viewer_name else "history" if name else "anonymous"
@@ -298,10 +331,7 @@ class StreamHub:
 
     def event_spectator_count(self, event_id: int) -> int:
         with self._lock:
-            subscriptions = self._spectator_subscribers(f"event.{event_id}")
-            for tournament_id in self._event_tournaments.get(event_id, ()):
-                subscriptions.update(self._spectator_subscribers(f"tournament.{tournament_id}"))
-            return len(subscriptions)
+            return self._spectator_count(self._event_spectator_topics(event_id), time.monotonic())
 
     def _spectator_subscribers(self, topic: str) -> set[StreamSubscription]:
         return {
@@ -310,62 +340,59 @@ class StreamHub:
             if not subscription.closed
         }
 
-    def publish_event_spectators(self, event_id: int) -> int:
-        with self._lock:
-            tournament_ids = tuple(self._event_tournaments.get(event_id, ()))
-        count = self.event_spectator_count(event_id)
-        data = {"event_id": event_id, "spectator_count": count}
-        self.publish(f"event.{event_id}", "spectators.changed", data, source="web")
-        for tournament_id in tournament_ids:
-            self.publish(
-                f"tournament.{tournament_id}",
-                "spectators.changed",
-                {**data, "tournament_id": tournament_id},
-                source="web",
+    def _spectator_count(self, topics: set[str], now: float) -> int:
+        identities: set[str | StreamSubscription] = set()
+        for topic in topics:
+            identities.update(
+                subscription.viewer_id or subscription
+                for subscription in self._spectator_subscribers(topic)
+                if now - subscription.connected_at >= SPECTATOR_MIN_CONNECTION_S
             )
-        return count
+            identities.update(
+                viewer_id for viewer_id, expiry in self._recent_spectators.get(topic, {}).items()
+                if expiry > now
+            )
+        return len(identities)
 
-    def publish_tournament_spectators(self, tournament_id: int) -> int:
-        tournament_topic = f"tournament.{tournament_id}"
-        topics = (tournament_topic, "tournament-spectators")
-        dispatches: list[tuple[StreamEnvelope, tuple[StreamSubscription, ...]]] = []
+    def publish_spectator_updates(self) -> None:
+        changes: list[tuple[str, str, int, int]] = []
         with self._lock:
-            event_ids = tuple(self._tournament_events.get(tournament_id, ()))
-            subscriptions = self._spectator_subscribers(tournament_topic)
-            for event_id in event_ids:
-                subscriptions.update(self._spectator_subscribers(f"event.{event_id}"))
-                for linked_tournament_id in self._event_tournaments.get(event_id, ()):
-                    subscriptions.update(self._spectator_subscribers(f"tournament.{linked_tournament_id}"))
-            spectator_count = len(subscriptions)
-            data = {
-                "tournament_id": tournament_id,
-                "spectator_count": spectator_count,
+            now = time.monotonic()
+            for topic, identities in tuple(self._recent_spectators.items()):
+                recent = {viewer_id: expiry for viewer_id, expiry in identities.items() if expiry > now}
+                if recent:
+                    self._recent_spectators[topic] = recent
+                else:
+                    del self._recent_spectators[topic]
+            topics = {
+                topic for topic in self._subscribers.keys() | self._recent_spectators.keys()
+                if topic.startswith(("tournament.", "event."))
             }
-            for topic in topics:
-                seq = self._seq_by_topic.get(topic, 0) + 1
-                self._seq_by_topic[topic] = seq
-                event = make_stream_event(
-                    topic,
-                    "spectators.changed",
-                    data,
-                    source="web",
-                    seq=seq,
-                    event_id=f"{topic}:{seq}",
+            for topic in tuple(topics):
+                kind, _, identifier = topic.partition(".")
+                topics.update(
+                    self._tournament_spectator_topics(int(identifier)) if kind == "tournament"
+                    else self._event_spectator_topics(int(identifier))
                 )
-                dispatches.append((event, tuple(self._subscribers.get(topic, ()))))
-            loop = self._loop
-        if loop is not None:
-            for event, subscribers in dispatches:
-                for subscription in subscribers:
-                    loop.call_soon_threadsafe(subscription.enqueue, event)
-        for event_id in event_ids:
-            self.publish(
-                f"event.{event_id}",
-                "spectators.changed",
-                {"event_id": event_id, "tournament_id": tournament_id, "spectator_count": spectator_count},
-                source="web",
-            )
-        return spectator_count
+            counts: dict[str, int] = {}
+            for topic in topics | self._published_spectator_counts.keys():
+                kind, _, identifier = topic.partition(".")
+                scope_id = int(identifier)
+                related = (
+                    self._tournament_spectator_topics(scope_id) if kind == "tournament"
+                    else self._event_spectator_topics(scope_id)
+                )
+                count = self._spectator_count(related, now)
+                if count:
+                    counts[topic] = count
+                if count != self._published_spectator_counts.get(topic, 0):
+                    changes.append((topic, kind, scope_id, count))
+            self._published_spectator_counts = counts
+        for topic, kind, scope_id, count in changes:
+            data = {f"{kind}_id": scope_id, "spectator_count": count}
+            self.publish(topic, "spectators.changed", data)
+            if kind == "tournament":
+                self.publish("tournament-spectators", "spectators.changed", data)
 
     def register_internal_client(self) -> asyncio.Queue[StreamEnvelope | None]:
         queue: asyncio.Queue[StreamEnvelope | None] = asyncio.Queue(maxsize=self._max_queue)
@@ -417,11 +444,19 @@ class StreamHub:
             loop = self._loop
         if loop is None:
             return event
+        game_event = event_type in GAME_STREAM_EVENT_TYPES
+        game_id = _event_game_id(event) if game_event else None
+        subscribers = tuple(
+            subscription for subscription in subscribers
+            if event_type not in subscription.excluded_types
+            and (not game_event or subscription.game_id is None or subscription.game_id == game_id)
+        )
         if ephemeral:
-            loop.call_soon_threadsafe(_enqueue_ephemeral_subscribers, subscribers, event)
+            if subscribers:
+                loop.call_soon_threadsafe(_enqueue_ephemeral_subscribers, subscribers, event)
             return event
-        for subscription in subscribers:
-            loop.call_soon_threadsafe(subscription.enqueue, event)
+        if subscribers:
+            loop.call_soon_threadsafe(_enqueue_subscribers, subscribers, event)
         for event_id in linked_event_ids:
             self.publish(
                 f"event.{event_id}",
@@ -602,12 +637,23 @@ def _enqueue_internal_event(
     queue.put_nowait(event)
 
 
+def _enqueue_subscribers(subscribers: tuple[StreamSubscription, ...], event: StreamEnvelope) -> None:
+    for subscription in subscribers:
+        subscription.enqueue(event)
+
+
 def _enqueue_ephemeral_subscribers(
     subscriptions: tuple[StreamSubscription, ...],
     event: StreamEnvelope,
 ) -> None:
     for subscription in subscriptions:
         subscription.enqueue_ephemeral(event)
+
+
+async def _publish_spectator_updates(hub: StreamHub) -> None:
+    while True:
+        await asyncio.sleep(SPECTATOR_UPDATE_INTERVAL_S)
+        hub.publish_spectator_updates()
 
 
 @contextlib.asynccontextmanager
@@ -617,9 +663,11 @@ async def _web_lifespan(app: FastAPI):
 
     tasks = (
         asyncio.create_task(app.state.tournament_estimate_cache.run(app.state.db_path), name="tournament-estimates"),
+        asyncio.create_task(app.state.tournament_counts_cache.run(app.state.db_path), name="tournament-counts"),
         asyncio.create_task(run_guest_upload_maintenance(app.state.db_path), name="form-upload-maintenance"),
         asyncio.create_task(run_donor_snapshot_updates(app.state.db_path), name="donor-snapshot"),
         asyncio.create_task(app.state.discord_runtime.run(), name="discord-notifications"),
+        asyncio.create_task(_publish_spectator_updates(app.state.stream_hub), name="spectator-counts"),
     )
     try:
         yield
@@ -655,7 +703,10 @@ def create_app(
     app.state.platform_privacy_cache = None
     app.state.worker_snapshot_task = None
     app.state.tournament_snapshot_tasks = {}
+    app.state.pending_tournament_snapshots = set()
     app.state.tournament_estimate_cache = TournamentEstimateCache()
+    app.state.tournament_counts_cache = TournamentCountsCache()
+    app.state.tournament_rating_summary_cache = TournamentRatingSummaryCache()
     app.add_middleware(GZipMiddleware, minimum_size=1_000)
     frontend_assets = FRONTEND_DIST_DIR / "assets"
     if frontend_assets.is_dir():
@@ -939,11 +990,11 @@ def create_app(
                 spectator=counts_as_spectator,
                 excluded_types=frozenset({"engine.info"}) if cross_table else None,
                 viewer_id=request.query_params.get("viewer_id", ""),
+                game_id=selected_game_id,
             )
-            if counts_as_spectator:
-                hub.publish_tournament_spectators(tournament_id)
             try:
                 initial_snapshot = await asyncio.to_thread(snapshot)
+                initial_snapshot["spectator_count"] = hub.tournament_spectator_count(tournament_id)
                 yield sse_stream_event(
                     hub.make_private_event(
                         topic,
@@ -963,17 +1014,9 @@ def create_app(
                         continue
                     if event is None:
                         break
-                    if (
-                        selected_game_id is not None
-                        and event.type in {"game.move", "engine.info", "clock.sync"}
-                        and _event_game_id(event) != selected_game_id
-                    ):
-                        continue
                     yield sse_stream_event(event)
             finally:
                 hub.unsubscribe(subscription)
-                if counts_as_spectator:
-                    hub.publish_tournament_spectators(tournament_id)
 
         return StreamingResponse(
             stream(),
@@ -1053,7 +1096,6 @@ def create_app(
         async def stream():
             topic = f"event.{event.id}"
             subscription = hub.subscribe(topic, viewer_id=request.query_params.get("viewer_id", ""))
-            hub.publish_event_spectators(event.id)
             try:
                 yield sse_stream_event(
                     hub.make_private_event(
@@ -1082,7 +1124,6 @@ def create_app(
                     yield sse_stream_event(stream_event)
             finally:
                 hub.unsubscribe(subscription)
-                hub.publish_event_spectators(event.id)
 
         return StreamingResponse(
             stream(),
@@ -1515,7 +1556,7 @@ def _social_preview_html(request: Request) -> str | None:
         if re.fullmatch(r"[1-9][0-9]{0,17}", token):
             tournament_id = int(token)
         else:
-            entry = public_url_catalog(connection)["paths"].get(f"/tournaments/{token}")
+            entry = tournament_public_url(connection, token)
             if entry is None:
                 return None
             tournament_id = entry["id"]
@@ -1559,23 +1600,15 @@ def _social_preview_html(request: Request) -> str | None:
                 f"{format_label}, {time_control}."
             )
         else:
-            summary = connection.execute(
-                """
-                SELECT COUNT(*) AS total,
-                       COUNT(*) FILTER (WHERE status = 'finished') AS finished
-                FROM games
-                WHERE tournament_id = ?
-                """,
-                (tournament.id,),
-            ).fetchone()
+            summary = request.app.state.tournament_counts_cache.peek(tournament.id)
             participant_count = len(tournament.config.participants)
             status = tournament.status.replace("_", " ").title()
             title = f"{tournament.name} | COPE Chess"
-            description = (
-                f"{format_label} tournament · {time_control} · "
-                f"{participant_count} engines · {summary['finished']} of "
-                f"{summary['total']} games complete · {status}."
+            progress = (
+                f"{summary['finished']} of {summary['total']} games complete · "
+                if summary is not None else ""
             )
+            description = f"{format_label} tournament · {time_control} · {participant_count} engines · {progress}{status}."
 
         template = FRONTEND_INDEX.read_text(encoding="utf-8")
         return _social_preview_document(
@@ -1583,6 +1616,7 @@ def _social_preview_html(request: Request) -> str | None:
             title=title,
             description=description,
             url=str(request.url),
+            tournament_id=tournament.id,
         )
     except Exception:
         return None
@@ -1597,6 +1631,7 @@ def _social_preview_document(
     title: str,
     description: str,
     url: str,
+    tournament_id: int | None = None,
 ) -> str:
     safe_title = escape(title, quote=True)
     safe_description = escape(description, quote=True)
@@ -1615,17 +1650,18 @@ def _social_preview_document(
         count=1,
         flags=re.IGNORECASE,
     )
-    tags = "\n    ".join(
-        (
-            '<meta property="og:site_name" content="COPE Chess" />',
-            '<meta property="og:type" content="website" />',
-            f'<meta property="og:title" content="{safe_title}" />',
-            f'<meta property="og:description" content="{safe_description}" />',
-            f'<meta property="og:url" content="{safe_url}" />',
-            f'<link rel="canonical" href="{safe_url}" />',
-        )
-    )
-    return document.replace("</head>", f"    {tags}\n  </head>", 1)
+    tags = [
+        '<meta property="og:site_name" content="COPE Chess" />',
+        '<meta property="og:type" content="website" />',
+        f'<meta property="og:title" content="{safe_title}" />',
+        f'<meta property="og:description" content="{safe_description}" />',
+        f'<meta property="og:url" content="{safe_url}" />',
+        f'<link rel="canonical" href="{safe_url}" />',
+    ]
+    if tournament_id is not None:
+        tags.append(f'<meta name="cope-tournament-id" content="{tournament_id}" />')
+    head = "\n    ".join(tags)
+    return document.replace("</head>", f"    {head}\n  </head>", 1)
 
 
 def _is_large_upload_request(request: Request) -> bool:
@@ -1726,72 +1762,68 @@ async def _publish_worker_snapshot(app: FastAPI, *, source: str) -> None:
 
 def _schedule_tournament_snapshot(app: FastAPI, tournament_id: int) -> None:
     tasks: dict[int, asyncio.Task] = app.state.tournament_snapshot_tasks
-    task = tasks.get(tournament_id)
-    if task is None or task.done():
+    app.state.pending_tournament_snapshots.add(tournament_id)
+    if tournament_id not in tasks:
         tasks[tournament_id] = asyncio.create_task(
             _publish_tournament_snapshot(app, tournament_id)
         )
 
 
 async def _publish_tournament_snapshot(app: FastAPI, tournament_id: int) -> None:
-    await asyncio.sleep(0.5)
-    payload = await asyncio.to_thread(
-        _tournament_snapshot_for_broadcast,
-        app,
-        tournament_id,
-    )
     hub: StreamHub = app.state.stream_hub
+    pending: set[int] = app.state.pending_tournament_snapshots
     topic = f"tournament.{tournament_id}"
-    if payload is None:
-        # A large snapshot is expensive to serialize once per subscriber and can
-        # starve unrelated requests. Send a tiny invalidation event; clients
-        # already coalesce these and refresh through the normal HTTP endpoint.
-        hub.publish(
-            topic,
-            "tournament.changed",
-            {"tournament_id": tournament_id},
-            source="web",
-        )
-        return
-    hub.publish(topic, "tournament.snapshot", payload, source="web")
+    try:
+        while tournament_id in pending:
+            await asyncio.sleep(0.5)
+            pending.discard(tournament_id)
+            subscribed = hub.has_tournament_subscribers(tournament_id)
+            payload = await asyncio.to_thread(
+                _tournament_snapshot_for_broadcast, app, tournament_id, subscribed
+            )
+            if not subscribed:
+                continue
+            if payload is None:
+                hub.publish(topic, "tournament.changed", {"tournament_id": tournament_id}, source="web")
+            else:
+                hub.publish(topic, "tournament.snapshot", payload, source="web")
+    finally:
+        app.state.tournament_snapshot_tasks.pop(tournament_id, None)
 
 
 def _tournament_snapshot_for_broadcast(
     app: FastAPI,
     tournament_id: int,
+    subscribed: bool,
 ) -> dict[str, Any] | None:
-    connection = connect_database(app.state.db_path)
-    try:
-        row = connection.execute(
-            "SELECT COUNT(*) AS count FROM games WHERE tournament_id = ? AND record_eligible = 1",
-            (tournament_id,),
-        ).fetchone()
-        if row is not None and int(row["count"]) > MAX_BROADCAST_SNAPSHOT_GAMES:
-            return None
-    finally:
-        connection.close()
-    return _tournament_snapshot(app, tournament_id)
-
-
-def _tournament_snapshot(app: FastAPI, tournament_id: int) -> dict[str, Any]:
     hub: StreamHub = app.state.stream_hub
     connection = connect_database(app.state.db_path)
     try:
+        if not subscribed:
+            rows = connection.execute(
+                "SELECT id FROM games WHERE tournament_id = ? AND record_eligible = 1 AND status IN ('live', 'assigned')",
+                (tournament_id,),
+            )
+            hub.prune_tournament_live(tournament_id, {int(row["id"]) for row in rows})
+            return None
         tournament = get_tournament(connection, tournament_id)
-        if tournament is None:
+        if tournament is None or tournament.status == "draft":
             return {"error": "tournament not found"}
-        payload = _tournament_live_payload(
-            connection,
-            tournament,
-            hub.tournament_live(tournament_id),
-        )
+        if _is_event_tournament(connection, tournament_id):
+            row = connection.execute(
+                "SELECT COUNT(*) AS count FROM games WHERE tournament_id = ? AND record_eligible = 1",
+                (tournament_id,),
+            ).fetchone()
+            if row is not None and int(row["count"]) > MAX_BROADCAST_SNAPSHOT_GAMES:
+                return None
+            payload = _tournament_live_payload(connection, tournament, hub.tournament_live(tournament_id))
+        else:
+            engines = _engine_names(connection)
+            active_games = list_active_games(connection, tournament_id=tournament_id)
+            payload = _tournament_shared_state(connection, tournament, engines, active_games)
         hub.prune_tournament_live(
             tournament_id,
-            {
-                game["id"]
-                for game in payload["active_games"]
-                if game["status"] in {"assigned", "live"}
-            },
+            {game["id"] for game in payload["active_games"]},
         )
         return payload
     finally:
@@ -3103,7 +3135,8 @@ def _home_tournament_cards(
     connection: sqlite3.Connection,
     engines: dict[int, str],
     *,
-    estimate_cache: TournamentEstimateCache | None = None,
+    estimate_cache: TournamentEstimateCache,
+    counts_cache: TournamentCountsCache,
 ) -> list[dict[str, Any]]:
     cards: list[dict[str, Any]] = []
     event_tournament_ids = _puzzle_gauntlet_tournament_ids(connection)
@@ -3118,8 +3151,8 @@ def _home_tournament_cards(
         tournaments,
         engines,
         include_completed_estimates=False,
-        include_active_estimates=False,
         estimate_cache=estimate_cache,
+        counts_cache=counts_cache,
     )
     for tournament, summary in zip(tournaments, summaries, strict=True):
         active_games = list_active_games(
@@ -3339,12 +3372,8 @@ def _tournament_live_payload(
         clocks = _merge_clock_data(clocks, game_live.get("clocks"))
         if isinstance(game_live.get("clock_state"), dict):
             clock_state = dict(game_live["clock_state"])
-    payload = {
-        "tournament": {
-            "id": tournament.id,
-            "status": tournament.status,
-            "current_round": tournament.current_round,
-        },
+    return {
+        **_tournament_shared_state(connection, tournament, engines, active_games),
         "game": _game_payload(viewer_game, engines, live=True) if viewer_game else None,
         "opening": opening or {"name": "Start position", "fen": "startpos"},
         "moves": _move_payloads(viewer_moves, opening, variant=tournament.config.variant),
@@ -3352,10 +3381,24 @@ def _tournament_live_payload(
         "clocks": clocks,
         "clock_state": clock_state,
         "engine_infos": _live_engine_info_payloads(live),
+    }
+
+
+def _tournament_shared_state(
+    connection: sqlite3.Connection,
+    tournament: TournamentRecord,
+    engines: dict[int, str],
+    active_games: tuple[GameRecord, ...],
+) -> dict[str, Any]:
+    return {
+        "tournament": {
+            "id": tournament.id,
+            "status": tournament.status,
+            "current_round": tournament.current_round,
+        },
         "standings": _standings(connection, tournament, engines),
         "active_games": [_game_payload(game, engines, live=True) for game in active_games],
     }
-    return payload
 
 
 def _cross_table_games_payload(
@@ -4020,6 +4063,26 @@ def _score_percent(points: float, scoring_opportunities: float) -> float:
     return points / scoring_opportunities * 100 if scoring_opportunities else 0.0
 
 
+class TournamentRatingSummaryCache:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[int, tuple[float, list[dict[str, Any]]]] = {}
+
+    def get(self, connection: sqlite3.Connection, tournament_id: int) -> list[dict[str, Any]]:
+        entry = self._entries.get(tournament_id)
+        if entry is not None and time.monotonic() - entry[0] < 30:
+            return entry[1]
+        with self._lock:
+            entry = self._entries.get(tournament_id)
+            if entry is not None and time.monotonic() - entry[0] < 30:
+                return entry[1]
+            summaries = _tournament_rating_summaries(connection, tournament_id)
+            if tournament_id not in self._entries and len(self._entries) >= 64:
+                self._entries.pop(next(iter(self._entries)))
+            self._entries[tournament_id] = time.monotonic(), summaries
+            return summaries
+
+
 def _tournament_rating_summaries(
     connection: sqlite3.Connection,
     tournament_id: int,
@@ -4034,6 +4097,8 @@ def _tournament_rating_summaries(
         """,
         (tournament_id,),
     ).fetchall()
+    if not commits:
+        return []
     history_by_list: dict[int, list[dict[str, Any]]] = {}
     for item in connection.execute(
         """
@@ -4124,294 +4189,68 @@ def _tournament_rating_summaries(
     return summaries
 
 
-def _tournament_summary(
-    connection: sqlite3.Connection,
-    tournament: TournamentRecord,
-    engines: dict[int, str],
-    *,
-    estimator: TournamentEstimator | None = None,
-    games: tuple[GameRecord, ...] | None = None,
-    summary: dict[str, int] | None = None,
-    estimate: Any | None = None,
-) -> dict[str, Any]:
-    tournament_games = tuple(
-        game
-        for game in (
-            games if games is not None else list_games(connection, tournament.id)
-        )
-        if game.record_eligible
-    )
-    game_summary = summary if summary is not None else _summarize_games(tournament_games)
-    tournament_estimate = estimate or (estimator or TournamentEstimator(connection)).estimate(
-        tournament,
-        tournament_games,
-    )
-    participant_names = [
-        engines.get(engine_id, f"Engine {engine_id}")
-        for engine_id in tournament.config.participants
-    ]
-    total_games = game_summary["total"]
-    finished_games = game_summary["finished"]
-    return {
-        "record": tournament,
-        "summary": game_summary,
-        "participant_names": participant_names,
-        "participant_preview": participant_names[:6],
-        "participant_overflow": max(0, len(participant_names) - 6),
-        "participant_count": len(participant_names),
-        "progress_percent": round(finished_games / total_games * 100) if total_games else 0,
-        "time_control": _time_control_label(tournament.config.time_control),
-        "format": "Historical results" if tournament.historical else tournament.config.format.value.replace("_", " ").title(),
-        "estimate": tournament_estimate.to_dict(),
-    }
-
-
 def _tournament_summaries(
     connection: sqlite3.Connection,
     tournaments: tuple[TournamentRecord, ...],
     engines: dict[int, str],
     *,
-    estimator: TournamentEstimator | None = None,
+    estimate_cache: TournamentEstimateCache,
+    counts_cache: TournamentCountsCache,
     include_completed_estimates: bool = True,
-    include_active_estimates: bool = True,
-    estimate_cache: TournamentEstimateCache | None = None,
 ) -> list[dict[str, Any]]:
-    if not tournaments:
-        return []
-    tournament_ids = tuple(tournament.id for tournament in tournaments)
-    placeholders = ", ".join("?" for _ in tournament_ids)
-    duration_columns = (
-        """
-               COUNT(*) FILTER (
-                 WHERE status = 'finished'
-                   AND started_at IS NOT NULL
-                   AND finished_at IS NOT NULL
-                   AND finished_at::timestamptz > started_at::timestamptz
-                   AND finished_at::timestamptz
-                     <= started_at::timestamptz + INTERVAL '7 days'
-               ) AS duration_sample,
-               percentile_cont(0.5) WITHIN GROUP (
-                 ORDER BY EXTRACT(
-                   EPOCH FROM (
-                     finished_at::timestamptz - started_at::timestamptz
-                   )
-                 )
-               ) FILTER (
-                 WHERE status = 'finished'
-                   AND started_at IS NOT NULL
-                   AND finished_at IS NOT NULL
-                   AND finished_at::timestamptz > started_at::timestamptz
-                   AND finished_at::timestamptz
-                     <= started_at::timestamptz + INTERVAL '7 days'
-               ) AS median_game_seconds
-        """
-        if include_completed_estimates
-        else "0 AS duration_sample, NULL::double precision AS median_game_seconds"
-    )
-    rows = connection.execute(
-        f"""
-        SELECT tournament_id,
-               COUNT(*) AS total,
-               COUNT(*) FILTER (WHERE status = 'pending') AS pending,
-               COUNT(*) FILTER (WHERE status = 'assigned') AS assigned,
-               COUNT(*) FILTER (WHERE status = 'live') AS live,
-               COUNT(*) FILTER (WHERE status = 'finished') AS finished,
-               COUNT(*) FILTER (WHERE status = 'abandoned') AS abandoned,
-               (
-                 SELECT COUNT(*)
-                 FROM (
-                   SELECT 1
-                   FROM tournament_games pair_game
-                   WHERE pair_game.tournament_id = tournament_games.tournament_id
-                     AND pair_game.record_eligible = 1
-                   GROUP BY
-                     LEAST(pair_game.white_engine_id, pair_game.black_engine_id),
-                     GREATEST(pair_game.white_engine_id, pair_game.black_engine_id),
-                     pair_game.opening_id,
-                     pair_game.match_id,
-                     (pair_game.game_number - 1) / 2,
-                     pair_game.tiebreak_kind,
-                     pair_game.source_tournament_id
-                 ) game_pairs
-               ) AS pairs,
-               {duration_columns}
-        FROM tournament_games
-        WHERE tournament_id IN ({placeholders}) AND record_eligible = 1
-        GROUP BY tournament_id
-        """,
-        tournament_ids,
-    )
-    stats = {
-        int(row["tournament_id"]): {
-            "summary": {
-                "total": int(row["total"]),
-                "pairs": int(row["pairs"]),
-                "pending": int(row["pending"]),
-                "assigned": int(row["assigned"]),
-                "live": int(row["live"]),
-                "finished": int(row["finished"]),
-                "abandoned": int(row["abandoned"]),
-            },
-            "duration_sample": int(row["duration_sample"]),
-            "median_game_seconds": (
-                float(row["median_game_seconds"])
-                if row["median_game_seconds"] is not None
-                else None
-            ),
-        }
-        for row in rows
-    }
-    active_ids = tuple(
-        tournament.id
-        for tournament in tournaments
-        if include_active_estimates
-        and estimate_cache is None
-        and tournament.status not in {"finished", "aborted"}
-    )
-    games_by_tournament: dict[int, list[GameRecord]] = {
-        tournament_id: [] for tournament_id in active_ids
-    }
-    for game in list_games_for_tournaments(connection, active_ids):
-        if game.record_eligible:
-            games_by_tournament[game.tournament_id].append(game)
-    shared_estimator = estimator or TournamentEstimator(connection)
-    result: list[dict[str, Any]] = []
-    empty_summary = {
-        "total": 0,
-        "pairs": 0,
-        "pending": 0,
-        "assigned": 0,
-        "live": 0,
-        "finished": 0,
-        "abandoned": 0,
-    }
+    counts = counts_cache.get(connection, tournaments)
+    summaries = []
     for tournament in tournaments:
-        values = stats.get(tournament.id)
-        game_summary = dict(values["summary"]) if values is not None else dict(empty_summary)
-        tournament_games = tuple(games_by_tournament.get(tournament.id, ()))
+        summary = counts[tournament.id]
+        total = summary["total"]
+        finished = summary["finished"]
         if tournament.status in {"finished", "aborted"}:
-            tournament_estimate = completed_tournament_estimate(
-                tournament,
-                total_games=game_summary["total"],
-                median_game_seconds=(
-                    values["median_game_seconds"] if values is not None else None
-                ),
-                sample_size=(values["duration_sample"] if values is not None else 0),
+            sample, median = (
+                counts_cache.completed_durations(connection, tournament.id, finished)
+                if include_completed_estimates
+                else (0, None)
             )
-        elif estimate_cache is not None and (cached_estimate := estimate_cache.get(tournament)) is not None:
-            tournament_estimate = cached_estimate
-        elif estimate_cache is not None or not include_active_estimates:
-            tournament_estimate = TournamentEstimate(
-                estimated_finish_at=None,
-                estimated_remaining_seconds=None,
-                median_game_seconds=None,
-                sample_size=0,
-                remaining_games=max(
-                    0,
-                    game_summary["total"]
-                    - game_summary["finished"]
-                    - game_summary["abandoned"],
-                ),
-                projected_total_games=game_summary["total"],
-                concurrency=tournament.config.concurrency,
-                confidence="unavailable",
-                basis="unavailable",
-                state="paused" if tournament.status == "paused" else "unavailable",
+            estimate = completed_tournament_estimate(
+                tournament, total_games=total, median_game_seconds=median, sample_size=sample
             )
         else:
-            tournament_estimate = shared_estimator.estimate(tournament, tournament_games)
-        result.append(
-            _tournament_summary(
-                connection,
-                tournament,
-                engines,
-                estimator=shared_estimator,
-                games=tournament_games,
-                summary=game_summary,
-                estimate=tournament_estimate,
-            )
+            estimate = estimate_cache.get(tournament)
+            if estimate is None:
+                estimate = TournamentEstimate(
+                    estimated_finish_at=None,
+                    estimated_remaining_seconds=None,
+                    median_game_seconds=None,
+                    sample_size=0,
+                    remaining_games=max(0, total - finished - summary["abandoned"]),
+                    projected_total_games=total,
+                    concurrency=tournament.config.concurrency,
+                    confidence="unavailable",
+                    basis="unavailable",
+                    state="paused" if tournament.status == "paused" else "unavailable",
+                )
+        names = [
+            engines.get(engine_id, f"Engine {engine_id}")
+            for engine_id in tournament.config.participants
+        ]
+        summaries.append(
+            {
+                "record": tournament,
+                "summary": summary,
+                "participant_names": names,
+                "participant_preview": names[:6],
+                "participant_overflow": max(0, len(names) - 6),
+                "participant_count": len(names),
+                "progress_percent": round(finished / total * 100) if total else 0,
+                "time_control": _time_control_label(tournament.config.time_control),
+                "format": (
+                    "Historical results"
+                    if tournament.historical
+                    else tournament.config.format.value.replace("_", " ").title()
+                ),
+                "estimate": estimate.to_dict(),
+            }
         )
-    return result
-
-
-def _summarize_games(games: tuple[GameRecord, ...]) -> dict[str, int]:
-    summary = {
-        "total": len(games),
-        "pairs": len({_game_pair_key(game) for game in games}),
-        "pending": 0,
-        "assigned": 0,
-        "live": 0,
-        "finished": 0,
-        "abandoned": 0,
-    }
-    for game in games:
-        summary[game.status] = summary.get(game.status, 0) + 1
-    return summary
-
-
-def _tournament_game_summary(
-    connection: sqlite3.Connection,
-    tournament_id: int,
-) -> dict[str, int]:
-    summary = {
-        "total": 0,
-        "pairs": 0,
-        "pending": 0,
-        "assigned": 0,
-        "live": 0,
-        "finished": 0,
-        "abandoned": 0,
-    }
-    rows = connection.execute(
-        """
-        SELECT status, COUNT(*) AS count
-        FROM tournament_games
-        WHERE tournament_id = ? AND record_eligible = 1
-        GROUP BY status
-        """,
-        (tournament_id,),
-    )
-    for row in rows:
-        count = int(row["count"])
-        summary[row["status"]] = count
-        summary["total"] += count
-    pair_row = connection.execute(
-        """
-        SELECT COUNT(*) AS count
-        FROM (
-          SELECT 1
-          FROM tournament_games
-          WHERE tournament_id = ? AND record_eligible = 1
-          GROUP BY
-            LEAST(white_engine_id, black_engine_id),
-            GREATEST(white_engine_id, black_engine_id),
-            opening_id,
-            match_id,
-            (game_number - 1) / 2,
-            tiebreak_kind,
-            source_tournament_id
-        ) game_pairs
-        """,
-        (tournament_id,),
-    ).fetchone()
-    if pair_row is not None:
-        summary["pairs"] = int(pair_row["count"])
-    return summary
-
-
-def _game_pair_key(game: GameRecord) -> tuple[int, int, int | None, int | None, int, str | None, int | None]:
-    first_engine_id, second_engine_id = sorted(
-        (game.white_engine_id, game.black_engine_id)
-    )
-    return (
-        first_engine_id,
-        second_engine_id,
-        game.opening_id,
-        game.match_id,
-        (game.game_number - 1) // 2,
-        game.tiebreak_kind,
-        game.source_tournament_id,
-    )
+    return summaries
 
 
 def _settings_view(
